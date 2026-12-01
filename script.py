@@ -4,6 +4,12 @@ Scrape CocoWest.ca for Costco posts with scored category tagging, smart date-awa
 post discovery, Vancouver timestamps, Cart + Save-for-Next-Week shopping list,
 custom/historical item search, compact no-image checklist mode, BC tax estimator,
 all-time-low badges, and embedded price history.
+
+Post discovery does not trust CocoWest's tagging: each weekly category archive is checked first,
+and if nothing fresh is there the all-posts archive is read and every post is classified by its
+own title and date range (so Black Friday / Cyber Monday / Boxing Day posts filed under another
+tag are still found). Holiday weeks poll more hours, keep re-checking for a second update, and a
+"post still missing" email goes out if a weekly post hasn't shown up by 8 pm.
 """
 import html
 import json
@@ -28,6 +34,7 @@ from bs4 import BeautifulSoup
 
 BASE_URL = "https://www.cocowest.ca/"
 MONDAY_CAT_URL = "https://www.cocowest.ca/category/archives/monday-sales-posts/"
+ALL_POSTS_URL = "https://www.cocowest.ca/category/archives/"  # parent of every post category
 WEEKEND_CAT_URL = "https://www.cocowest.ca/category/archives/saturday-weekend-update/"
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "public"))
 DEBUG = os.getenv("DEBUG") == "1"
@@ -63,6 +70,23 @@ WEEKEND_WINDOWS = {  # weekend update; Saturday is the fallback
 }
 
 HUNT_GRACE_MIN = 20  # GitHub cron runs can start late; allow this much past a window's end
+
+# Holiday weeks (Black Friday -> Cyber Monday, Dec 20 -> Jan 5, plus EXTRA_SPECIAL_DATES): CocoWest posts
+# at odd hours and under odd tags, so poll all day on the days a post could land, and keep
+# re-checking after a post is captured in case a second update follows.
+SPECIAL_MONDAY_WINDOWS = {d: [(_hm(7), _hm(23))] for d in (0, 1, 2)}
+SPECIAL_WEEKEND_WINDOWS = {d: [(_hm(7), _hm(23))] for d in (3, 4, 5, 6)}
+
+# Re-checks after a capture (holiday periods only) are deliberately light: hourly, for a couple of days, one request.
+RECHECK_DAYS = int(os.getenv("RECHECK_DAYS", "2"))  # keep re-checking for this many days after capture (0 = never)
+
+# "Post still missing" email: sent when a weekly post is still not captured in this 15-minute slot.
+ALERT_DAYS = {"monday": (0, 1, 2), "weekend": (4, 5)}
+ALERT_AT_MIN = _hm(20)
+ALERT_SLOT_MIN = 15
+# Remembers which alerts were already sent so overlapping cron runs can't email twice. Only survives between
+# runs if the workflow persists it (actions/cache on this path); without that, the 15-minute slot is the guard.
+ALERT_STATE_FILE = Path(os.getenv("ALERT_STATE_FILE", ".alert_state.json"))
 
 CHALLENGE_MARKERS = (
     "just a moment",
@@ -248,12 +272,95 @@ def weekend_over(rng, forced: bool, today, monday_range=None) -> bool:
     return today > rng[1] + timedelta(days=1)
 
 
-def latest_from_category(cat_html: str):
-    """Return (url, date_range) for the newest post on a CocoWest category archive page."""
-    soup = BeautifulSoup(cat_html, "html.parser")
+DATED_POST_RE = re.compile(r"^/(\d{4})/(\d{2})/[^/]+/?$")  # CocoWest permalinks: /2026/11/slug/
+
+# Posts that are never a weekly sales post, whatever tag they carry.
+NON_SALES_RE = re.compile(
+    r"super\s*post|aisle|food\s+review|\breview\b|recipe|giveaway|recall|executive\s+coupon|"
+    r"cash\s*back|capital\s+one|how\s+to\s+save|sponsored",
+    re.I,
+)
+SALES_TITLE_RE = re.compile(
+    r"flyer|sales?\s+items?|sales?\s+update|weekend\s+update|boxing\s+(?:day|week)|black\s+friday|cyber\s+monday",
+    re.I,
+)
+WEEKEND_TITLE_RE = re.compile(r"weekend\s+update", re.I)
+# Category label printed on each listing card -> which weekly post it is.
+LABEL_HINTS = (
+    (re.compile(r"monday\s+sales\s+posts?", re.I), "monday"),
+    (re.compile(r"saturday\s+weekend\s+sales\s+update|thursday\s+sales\s+updates?", re.I), "weekend"),
+)
+NOYEAR_RE = re.compile(
+    rf"\b({_MONTH_PAT})\.?\s+(\d{{1,2}}){_ORD}(?:\s*[-–—]\s*|\s+to\s+)(?:({_MONTH_PAT})\.?\s+)?(\d{{1,2}}){_ORD}\b",
+    re.I,
+)
+NOYEAR_SINGLE_RE = re.compile(rf"\b({_MONTH_PAT})\.?\s+(\d{{1,2}}){_ORD}\b", re.I)
+
+
+def is_dated_permalink(href: str) -> bool:
+    return is_post_link(href) and bool(DATED_POST_RE.match(urlparse(href).path))
+
+
+def parse_range_noyear(text: str, href: str):
+    """'Boxing Day Special - Dec 26-28' with no year: take the year from the /YYYY/MM/ permalink."""
+    m = DATED_POST_RE.match(urlparse(href).path)
+    if not m:
+        return None
+    url_year, url_month = int(m.group(1)), int(m.group(2))
+    r = NOYEAR_RE.search(text or "")
+    if r:
+        m1, d1, m2, d2 = r.groups()
+        mo1 = _month_num(m1)
+        mo2 = _month_num(m2) if m2 else mo1
+        d1, d2 = int(d1), int(d2)
+    else:
+        s = NOYEAR_SINGLE_RE.search(text or "")
+        if not s:
+            return None
+        mo1 = mo2 = _month_num(s.group(1))
+        d1 = d2 = int(s.group(2))
+    if not mo1 or not mo2:
+        return None
+    if mo1 - url_month > 6:  # "Dec 28" in a January post
+        y1 = url_year - 1
+    elif url_month - mo1 > 6:  # "Jan 2" in a December post
+        y1 = url_year + 1
+    else:
+        y1 = url_year
+    y2 = y1 + 1 if mo2 < mo1 else y1
+    try:
+        start, end = date(y1, mo1, d1), date(y2, mo2, d2)
+    except ValueError:
+        return None
+    return (start, end) if start <= end else None
+
+
+def _card_text(a, container) -> str:
+    """Text of the listing card around a post link (climb until the parent holds a second post)."""
+    card = a
+    for parent in a.parents:
+        if parent is container or getattr(parent, "name", None) in (None, "[document]", "html", "body"):
+            break
+        posts = {
+            urljoin(BASE_URL, x["href"]).split("#")[0]
+            for x in parent.find_all("a", href=True)
+            if is_dated_permalink(urljoin(BASE_URL, x["href"]).split("#")[0])
+        }
+        if len(posts) > 1:
+            break
+        card = parent
+    return card.get_text(" ", strip=True)[:600]
+
+
+def list_posts(page_html: str):
+    """Every post link on a CocoWest listing page, newest first.
+
+    Returns [{href, text, range, hint, pos}] where hint is the card's own category label
+    ("monday" / "weekend" / None) and range comes from the title, slug or /YYYY/MM/ permalink.
+    """
+    soup = BeautifulSoup(page_html, "html.parser")
     container = soup.select_one("main, #primary, #content") or soup
-    texts = {}
-    order = []
+    texts, anchors, order = {}, {}, []
     for a in container.find_all("a", href=True):
         if in_bad_region(a, container):
             continue
@@ -265,22 +372,102 @@ def latest_from_category(cat_html: str):
         ).strip()
         if href not in texts:
             texts[href] = text
+            anchors[href] = a
             order.append(href)
         elif len(text) > len(texts[href]):
             texts[href] = text
 
-    entries = [
-        {
-            "href": h,
-            "range": parse_range(f"{texts[h]} {urlparse(h).path.replace('-', ' ')}"),
-        }
-        for h in order
-    ]
+    dated = [h for h in order if is_dated_permalink(h)]  # drops landing pages / promo links
+    if dated:
+        order = dated
+
+    entries = []
+    for pos, h in enumerate(order):
+        blob = f"{texts[h]} {urlparse(h).path.replace('-', ' ')}"
+        rng = parse_range(blob) or parse_range_noyear(blob, h)
+        hint = None
+        if is_dated_permalink(h):
+            card = _card_text(anchors[h], container)
+            hint = next((k for rx, k in LABEL_HINTS if rx.search(card)), None)
+        entries.append({"href": h, "text": texts[h], "range": rng, "hint": hint, "pos": pos})
+    return entries
+
+
+def _newest(entries):
+    return max(entries, key=lambda e: (e["range"][1], e["range"][0], -e["pos"]))
+
+
+def latest_from_category(cat_html: str, kind=None):
+    """Return (url, date_range) for the newest sales post on a CocoWest category archive page.
+
+    "Newest" is the latest date range among the top few posts, not just the first link, so a
+    sticky or re-published older post at the top of the archive can't hide this week's post.
+    """
+    entries = list_posts(cat_html)
     if not entries:
         return None, None
-    top = entries[:3]
-    pick = next((e for e in top if e["range"]), top[0])
-    return pick["href"], pick["range"]
+    dated = [e for e in entries[:6] if e["range"] and not NON_SALES_RE.search(e["text"])]
+    if not dated:
+        return entries[0]["href"], None
+    best = _newest(dated)
+    return best["href"], best["range"]
+
+
+def classify_entry(e):
+    """'monday', 'weekend' or None, from the post's own title and dates (tag is only a hint)."""
+    title, rng = e["text"], e["range"]
+    if not rng or NON_SALES_RE.search(title):
+        return None
+    if e["hint"]:
+        return e["hint"]
+    if not SALES_TITLE_RE.search(f"{title} {urlparse(e['href']).path.replace('-', ' ')}"):
+        return None
+    start, end = rng
+    if WEEKEND_TITLE_RE.search(title) or (end - start).days <= 4 or start.weekday() >= 3:
+        return "weekend"  # short span or Thu-Sun start = a weekend/holiday update
+    return "monday"
+
+
+def best_candidate(a, b):
+    """Pick the (url, range) candidate with the later date range; ties keep `a`."""
+    a, b = a or (None, None), b or (None, None)
+    if not b[0]:
+        return a
+    if not a[0]:
+        return b
+    if b[1] and (not a[1] or (b[1][1], b[1][0]) > (a[1][1], a[1][0])):
+        return b
+    return a
+
+
+def discover_by_title(scraper, kinds):
+    """Tag-independent lookup: read the all-posts archive (then the homepage) and classify every
+    post by title + date range. Returns {kind: (url, range)} for the kinds it can find."""
+    entries, last = [], None
+    for url in (ALL_POSTS_URL, BASE_URL):
+        try:
+            entries = list_posts(fetch(scraper, url, retries=2))
+        except RuntimeError as exc:
+            last = exc
+            continue
+        if entries:
+            break
+    if not entries:
+        if last:
+            raise last
+        return {}
+    kinds_found = [(e, classify_entry(e)) for e in entries[:24]]
+    if DEBUG:
+        for e, k in kinds_found:
+            print(f"[discover] {k or '-':8} hint={e['hint'] or '-':8} {e['range']} {e['href']}")
+    found = {}
+    for kind in kinds:
+        pool = [e for e, k in kinds_found if k == kind]
+        if pool:
+            best = _newest(pool)
+            found[kind] = (best["href"], best["range"])
+    return found
+
 
 IMG_URL_RE = re.compile(
     r"^(https?:)?//\S+?\.(jpe?g|png|webp|gif|avif)(\?\S*)?$|^/\S+?\.(jpe?g|png|webp|gif|avif)(\?\S*)?$",
@@ -349,7 +536,7 @@ FLYER_RE = re.compile(r"costco\s*1", re.I)
 
 CATEGORY_OVERRIDES = (
     (re.compile(r"\b(sound\s*bars?|apple\s*watch(?:es)?|apple\s*tvs?|apple\s*airpods?|apple\s*ipads?|apple\s*macbooks?|apple\s*pencils?|surge\s*protectors?|power\s*banks?|dash\s*cams?|memory\s*cards?|sd\s*cards?|micro\s*sd|gift\s*cards?|gaming\s*monitors?|smart\s*tvs?|oled\s*tvs?|qled\s*tvs?)\b", re.I), "electronics"),
-    (re.compile(r"\b(water\s*flossers?|waterpiks?|body\s*butters?|body\s*wash(?:es)?|hand\s*soaps?|hand\s*creams?|face\s*creams?|eye\s*creams?|shave\s*creams?|shaving\s*creams?|lip\s*balms?|tea\s*tree|epsom\s*salts?|milk\s*thistle|protein\s*powders?|whey\s*protein|collagen\s*peptides?|electrolyte\s*powders?|liquid\s*i\.?v\.?|contact\s*lens(?:es)?|heating\s*pads?| massage\s*guns?)\b", re.I), "health"),
+    (re.compile(r"\b(water\s*flossers?|waterpiks?|body\s*butters?|body\s*wash(?:es)?|hand\s*soaps?|hand\s*creams?|face\s*creams?|eye\s*creams?|shave\s*creams?|shaving\s*creams?|lip\s*balms?|tea\s*tree|epsom\s*salts?|milk\s*thistle|protein\s*powders?|whey\s*protein|collagen\s*peptides?|electrolyte\s*powders?|liquid\s*i\.?v\.?|contact\s*lens(?:es)?|heating\s*pads?|massage\s*guns?)\b", re.I), "health"),
     (re.compile(r"\b(motor\s*oils?|synthetic\s*oils?|windshield\s*wash|wiper\s*blades?|cat\s*litter|dog\s*food|cat\s*food|dog\s*treats?|cat\s*treats?|pee\s*pads?|dish\s*soaps?|laundry\s*detergents?|dishwasher\s*tabs?|dishwasher\s*pods?|dryer\s*sheets?|garbage\s*bags?|trash\s*bags?|food\s*wrap|parchment\s*paper|aluminum\s*foil|furnace\s*filters?|toilet\s*paper|paper\s*towels?)\b", re.I), "household"),
     (re.compile(r"\b(bar\s*stools?|towel\s*bars?|towel\s*warmers?|tea\s*towels?|bath\s*towels?|bath\s*mats?|welcome\s*mats?|area\s*rugs?|bed\s*frames?|picture\s*frames?|sleeping\s*bags?|duffel\s*bags?|garment\s*bags?|luggage|step\s*stools?|folding\s*tables?|folding\s*chairs?|office\s*chairs?|gaming\s*chairs?|patio\s*umbrellas?|fire\s*pits?|water\s*bottles?|travel\s*mugs?)\b", re.I), "home"),
     (re.compile(r"\b(water\s*pitchers?|brita|air\s*purifiers?|water\s*coolers?|ice\s*makers?|coffee\s*makers?|espresso\s*machines?|rice\s*cookers?|slow\s*cookers?|pressure\s*cookers?|air\s*fryers?|stand\s*mixers?|hand\s*mixers?|immersion\s*blenders?|food\s*processors?|food\s*savers?|vacuum\s*sealers?|bread\s*makers?|waffle\s*makers?)\b", re.I), "appliances"),
@@ -412,7 +599,7 @@ CATEGORY_RULES = {
         r"fan|tower\s*fan|pedestal\s*fan|circulator|ceiling\s*fan|woozo|iris\s*usa|vornado|lasko|bionaire|rowenta|dyson\s*cool|dyson\s*hot|dyson\s*purifier|heater|space\s*heater|ceramic\s*heater|oil\s*radiator|patio\s*heater|de'longhi\s*heater|air\s*conditioner|window\s*ac|portable\s*ac|mini\s*split|dehumidifier|humidifier|cool\s*mist|warm\s*mist|evaporative|air\s*purifier|hepa\s*filter|winix|levoit|blueair|coway|austin\s*air|iqair|germguardian|honeywell\s*purifier|medify|duux|stadler\s*form|"
         r"grill|gas\s*grill|propane\s*grill|charcoal\s*grill|pellet\s*grill|kamado|flat\s*top|griddle\s*grill|indoor\s*grill|contact\s*grill|panini\s*press|weber|genesis|spirit\s*ii|q1200|q2200|traeger|pit\s*boss|camp\s*chef|recteq|green\s*mountain|blackstone|napoleon|broil\s*king|char-?broil|nexgrill|big\s*green\s*egg|kamado\s*joe|masterbuilt|bradley\s*smoker|smoker|pizza\s*oven|ooni|gozney|roccbox|solo\s*stove\s*pi|"
         r"cooker|rice\s*cooker|slow\s*cooker|pressure\s*cooker|multi-?cooker|instant\s*pot|crock-?pot|cuckoo|aromab|sous\s*vide|anova|joule|"
-        r"fridge|refrigerator|mini\s*fridge|bar\s*fridge|wine\s*fridge|wine\s*cellar|wine\s*cooler|beverage\s*center|beverage\s*cooler|kegerator|freezer|chest\s*freezer|upright\s*freezer|dishwasher|washer|washing\s*machine|dryer|laundry\s*center|range|stove|cooktop|induction\s*cooktop|wall\s*oven|range\s*hood|over-?the-?range|garbage\s*disposal|insinkerator|danby|hisense\s*fridge|midea|frigidaire|galanz|arctic\s*king|insignia|whirlpool|maytag|kitchenaid\s*appliance|ge\s*profile|ge\s*appliances|cafe\s*appliance|lg\s*wash|lg\s*fridge|samsung\s*bespoke|bosch\s*dishwasher|marathon\s*appliances| Koolatron|silhouette|"
+        r"fridge|refrigerator|mini\s*fridge|bar\s*fridge|wine\s*fridge|wine\s*cellar|wine\s*cooler|beverage\s*center|beverage\s*cooler|kegerator|freezer|chest\s*freezer|upright\s*freezer|dishwasher|washer|washing\s*machine|dryer|laundry\s*center|range|stove|cooktop|induction\s*cooktop|wall\s*oven|range\s*hood|over-?the-?range|garbage\s*disposal|insinkerator|danby|hisense\s*fridge|midea|frigidaire|galanz|arctic\s*king|insignia|whirlpool|maytag|kitchenaid\s*appliance|ge\s*profile|ge\s*appliances|cafe\s*appliance|lg\s*wash|lg\s*fridge|samsung\s*bespoke|bosch\s*dishwasher|marathon\s*appliances|Koolatron|silhouette|"
         r"iron|steam\s*iron|garment\s*steamer|chi\s*iron|sunbeam|conair|hair\s*dryer|blow\s*dryer|straightener|flat\s*iron|curling\s*iron|curling\s*wand|hot\s*air\s*brush|revlon\s*one-?step|drybar|t3\b|ghd\b|bio\s*ionic|l'ange|sodastream|drinkmate|aarke|sparkel|brita\s*pitcher|brita\s*dispenser|zerowater|berkey|water\s*drop|reverse\s*osmosis|water\s*cooler|vitapur|primo\s*water|ice\s*maker|nugget\s*ice|ge\s*opal|euhomy|silonn|juicer|masticating\s*juicer|nama|hurom|omega\s*juicer|breville\s*juicer|food\s*processor|magimix|meat\s*grinder|slicer|dehydrator|excalibur|cosori\s*dehydrator|vacuum\s*sealer|foodsaver|nesco|anova\s*sealer|waffle\s*maker|pancake\s*maker|crepe\s*maker|bread\s*maker|pasta\s*maker|marcato|philips\s*pasta|popcorn\s*maker|whirley\s*pop|fondue|raclette|hot\s*pot|electric\s*skillet|electric\s*wok|electric\s*griddle|presto|zojirushi\s*griddle)(?:s|es)?\b",
         re.I,
     ),
@@ -442,12 +629,12 @@ CATEGORY_RULES = {
         r"detergent|laundry\s*detergent|laundry\s*pods|laundry\s*pac|tide|pods\b|power\s*pods|gain|flings|persil|purex|all\s*free\s*clear|arm\s*&\s*hammer|ecos\b|nellie'?s|tru\s*earth|woolite|zero\s* detergent|downy|unstopables|rinse\s*&\s*refresh|bounce|dryer\s*sheet|fabric\s*softener|scent\s*booster|snuggle|fleecy|wool\s*dryer\s*ball|oxiclean|resolve|shout\b|spray\s*'n\s*wash|tide\s*to\s*go|stain\s*remover|bleach|clorox|javex|borax|washing\s*soda|"
         r"dish\s*soap|dish\s*liquid|dawn|powerwash|platinum\s*plus|palmolive|ivory\s*dish|ecos\s*dish|meyers\s*clean\s*day|seventh\s*generation|method\b|attitude\b|cascade|platinum\s*actionpacs|finish|quantum\b|powerball|jet-?dry|rinse\s*aid|dishwasher\s*cleaner|affresh|lemi\s*shine|"
         r"trash\s*bag|garbage\s*bag|kitchen\s*bag|drawstring\s*bag|yard\s*waste\s*bag|glad|forceflex|hefty|kirkland\s*garbage|compost\s*bag|biobag|foil|aluminum\s*foil|alcan|reynolds\s*wrap|ziploc|freezer\s*bag|slider\s*bag|sandwich\s*bag|snack\s*bag|stasher|parchment|parchment\s*paper|if\s*you\s*care|cling\s*wrap|plastic\s*wrap|food\s*wrap|stretch-?tite|saran|press'n\s*seal|wax\s*paper|butcher\s*paper|freezer\s*paper|muffin\s*liner|cupcake\s*liner|disposable\s*plate|paper\s*plate|chinet|solo\s*cup|red\s*cup|plastic\s*cutlery|plastic\s*fork|toothpick|skewer|straws|"
-        r"sponge|scotch-?brite|scrub\s*daddy|scrub\s*mommy|SOS\s*pad|steel\s*wool|mr\.\s*clean\s*magic\s*eraser|magic\s*eraser|microfiber\s*cloth|microfiber\s*towel|shop\s*towel|scott\s*shop|chamois|swiffer|wetjet|sweeper|duster\s*refill|vileda|easywring|promist|o-?cedar|spin\s*mop|mop\b|broom|push\s*broom|dustpan|squeegee|lint\s*roller|scotch-?gard| rubber\s*gloves|cleaning\s*gloves|"
+        r"sponge|scotch-?brite|scrub\s*daddy|scrub\s*mommy|SOS\s*pad|steel\s*wool|mr\.\s*clean\s*magic\s*eraser|magic\s*eraser|microfiber\s*cloth|microfiber\s*towel|shop\s*towel|scott\s*shop|chamois|swiffer|wetjet|sweeper|duster\s*refill|vileda|easywring|promist|o-?cedar|spin\s*mop|mop\b|broom|push\s*broom|dustpan|squeegee|lint\s*roller|scotch-?gard|rubber\s*gloves|cleaning\s*gloves|"
         r"cleaner|all-?purpose\s*cleaner|multi-?surface|disinfectant|disinfecting\s*wipes|lysol|clorox\s*wipes|mr\.\s*clean|pine-?sol|fabuloso|spic\s*and\s*span|simple\s*green|krud\s*kutter|goo\s*gone|goof\s*off|windex|glass\s*cleaner|invisible\s*glass|sprayway|pledge|old\s*english|weiman|stainless\s*steel\s*cleaner|granite\s*gold|cerama\s*bryte|barkeepers\s*friend|vim\b|comet\b|ajax|bon\s*ami|soft\s*scrub|scrubbing\s*bubbles|kaboom|tilex|clr\b|lime-?a-?way|zep\b|pink\s*stuff|folex|bissell\s*formula|resolve\s*carpet|drain\s*cleaner|drano|liquid-?plumr|green\s*gobbler|ridx|septic|toilet\s*bowl|lysol\s*toilet|clorox\s*wand|scrubbing\s*bubbles\s*drop|poo-?pourri|febreze|air\s*wick|glade|ozium|damp-?rid|"
         r"storage\s*container|food\s*storage|meal\s*prep\s*container|deli\s*container|snapware|pyrex\s*storage|rubbermaid|brilliance|easy\s*find\s*lids|sistema|lock\s*&\s*lock|cambro|oxo\s*pop|tupperware|mason\s*jar|ball\s*jar|bernardin|bento\s*box|bentgo|lunch\s*box|lunch\s*bag|packit|ice\s*pack|"
         r"light\s*bulb|led\s*bulb|flood\s*light|string\s*lights|feit\s*electric|luminus|sylvania|philips\s*led|filtrete|3m\s*filter|furnace\s*filter|air\s*filter|merv\s*\d+|brita\s*filter|maxtra|pur\s*filter|command\s*strip|command\s*hook|gorilla\s*glue|gorilla\s*tape|krazy\s*glue|super\s*glue|jb\s*weld|loctite|duct\s*tape|scotch\s*tape|magic\s*tape|painter'?s\s*tape|frog\s*tape|packing\s*tape|shipping\s*tape|bubble\s*wrap|moving\s*box|bungee\s*cord|ratchet\s*strap|zip\s*tie|cable\s*tie|velcro|wd-?40|3-?in-?one|silicone\s*spray|"
         r"cat\s*litter|clumping\s*litter|arm\s*&\s*hammer\s*litter|tidy\s*cats|fresh\s*step|world'?s\s*best\s*cat|pretty\s*litter|litter\s*genie|litter\s*locker|dog\s*food|cat\s*food|pet\s*food|kibble|wet\s*cat\s*food|wet\s*dog\s*food|kirkland\s*nature'?s\s*domain|purina|pro\s*plan|friskies|fancy\s*feast|beneful|pedigree|iams|eukanuba|blue\s*buffalo|wellness\s*core|acana|orijen|royal\s*canin|hill'?s\s*science|nutrience|go!\s*solutions|now\s*fresh|open\s*farm|stella\s*&\s*chewy|whimzees|dentastix|greenies|bully\s*stick|milk-?bone|benebone|nylabone|kong\b|chuckit|churu|temptations|dog\s*treat|cat\s*treat|freeze\s*dried\s*liver|salmon\s*oil\s*for\s*dogs|cosequin\s*for\s*dogs|apoquel|frontline|advantage\s*ii|k9\s*advantix|pee\s*pad|training\s*pad|poop\s*bag|earth\s*rated|dog\s*bed|cat\s*tree|scratching\s*post|pet\s*carrier|bird\s*seed|suet|kaytee|"
-        r"motor\s*oil|synthetic\s*oil|5w-?20|5w-?30|0w-?20|0w-?40|10w-?30|15w-?40|mobil\s*1|castrol|edge\s*oil|gtx\b|pennzoil|valvoline|shell\s*rotella|kirkland\s*oil|transmission\s*fluid|brake\s*fluid|coolant|antifreeze|prestone|fuel\s*injector|sea\s*foam|lucas\s*oil|techron|def\b|diesel\s*exhaust|windshield\s*wash|de-?icer|rain-?x|wiper\s*blade|michelin\s*wiper|bosch\s*icon|tirco|car\s*wash|meguiar|turtle\s*wax|chemical\s*guys|armor\s*all| Griot|lexol|invisible\s*glass|tire\s*shine|wheel\s*cleaner|floor\s*liner|weathertech|husky\s*liners|phantom\s*mat|seat\s*cover|car\s*cover|steering\s*wheel\s*cover|windshield\s*sunshade|jump\s*starter|noco\s*boost|battery\s*tender|ctek|tire\s*inflator|air\s*compressor|fanttik|viair|astroai|floor\s*jack|jack\s*stand|lug\s*wrench|torque\s*wrench|obd2|roof\s*rack|cargo\s*box|thule|yakima|hitch\s*rack|"
+        r"motor\s*oil|synthetic\s*oil|5w-?20|5w-?30|0w-?20|0w-?40|10w-?30|15w-?40|mobil\s*1|castrol|edge\s*oil|gtx\b|pennzoil|valvoline|shell\s*rotella|kirkland\s*oil|transmission\s*fluid|brake\s*fluid|coolant|antifreeze|prestone|fuel\s*injector|sea\s*foam|lucas\s*oil|techron|def\b|diesel\s*exhaust|windshield\s*wash|de-?icer|rain-?x|wiper\s*blade|michelin\s*wiper|bosch\s*icon|tirco|car\s*wash|meguiar|turtle\s*wax|chemical\s*guys|armor\s*all|Griot|lexol|invisible\s*glass|tire\s*shine|wheel\s*cleaner|floor\s*liner|weathertech|husky\s*liners|phantom\s*mat|seat\s*cover|car\s*cover|steering\s*wheel\s*cover|windshield\s*sunshade|jump\s*starter|noco\s*boost|battery\s*tender|ctek|tire\s*inflator|air\s*compressor|fanttik|viair|astroai|floor\s*jack|jack\s*stand|lug\s*wrench|torque\s*wrench|obd2|roof\s*rack|cargo\s*box|thule|yakima|hitch\s*rack|"
         r"ice\s*melt|road\s*salt|alaskan\s*ice\s*melter|safe\s*step|safe\s*paw|pest\s*control|raid\b|off!\b|deep\s*woods|thermacell|ortho\s*home\s*defense|roundup|killex|weed\s*b\s*gon|scotts\s*turf\s*builder|miracle-?gro|ant\s*trap|terro|combat\s*roach|mouse\s*trap|tomcat|victor\s*trap|Sticky\s*trap|propane\s*tank|worthington|flame\s*king|charcoal|kingsford|royal\s*oak|lump\s*charcoal|wood\s*pellets|smoking\s*chips|firestarter|firelog|duraflame|pine\s*mountain|lighter\s*fluid|bic\s*lighter|scripto)(?:s|es)?\b",
         re.I,
     ),
@@ -476,7 +663,7 @@ CATEGORY_RULES = {
         r"shampoo|dry\s*shampoo|conditioner|deep\s*conditioner|hair\s*mask|leave-?in|hair\s*oil|hair\s*serum|hair\s*spray|mousse|styling\s*gel|pomade|hair\s*wax|hair\s*clay|root\s*touch-?up|hair\s*dye|hair\s*color|olaplex|k18\b|kerastase|redken|biolage|pureology|amika|ouai\b|living\s*proof|moroccanoil|verb\b|briogeo|shea\s*moisture|mielle|cantu|maui\s*moisture|monday\s*hair|native\s*hair|kristin\s*ess|marc\s*anthony|john\s*frieda|paul\s*mitchell|nexus|nexxus|bed\s*head|tigi\b|aussie|herbal\s*essences|pantene|head\s*&\s*shoulders|selsun\s*blue|nizoral|ketoconazole|t/gel|t/sal|dove\s*hair|tresemme|garnier\s*fructis|whole\s*blends|l'oreal\s*elvive|everpure|ogx\b|aveeno\s*hair|kirkland\s*moisture\s*shampoo|batiste|klora?ne|nioxin|minoxidil|rogaine|viviscal|nutrafol|"
         r"body\s*wash|shower\s*gel|bath\s*soak|bubble\s*bath|bath\s*bomb|bar\s*soap|liquid\s*hand\s*soap|foaming\s*hand\s*soap|antibacterial\s*soap|dial\b|softsoap|ivory\b|olay|old\s*spice|axe\b|degree\s*body|dove\s*men|dove\s*body|caress|lever\s*2000|zest\b|irish\s*spring|coast\s*soap|dr\.\s*bronner|dr\.\s*teals|method\s*body|native\s*body|caprina|goat'?s\s*milk|l'occitane|philosophy|sol\s*de\s*janeiro|tree\s*hut|body\s*scrub|exfoliant|loofah|"
         r"lotion|body\s*lotion|hand\s*lotion|foot\s*cream|heel\s*balm|flexitol|o'keeffe'?s|working\s*hands|healthy\s*feet|bag\s*balm|uddersly\s*smooth|moisturizer|face\s*cream|day\s*cream|night\s*cream|eye\s*cream|neck\s*cream|strivectin|roc\b|olay\s*regenerist|l'oreal\s*revitalift|neutrogena\s*hydro\s*boost|aveeno\s*calm|aveeno\s*daily|aveeno\s*eczema|cerave|cetaphil|eucerin|aquaphor|vaseline|lubriderm|gold\s*bond|jergens|nivea|palmer'?s\s*cocoa|hempz|st\.\s*ives|curél|curel|glaxal\s*base|complex\s*15|vanicream|la\s*roche-?posay|cicaplast|lipikar|tolériane|vichy\b|mineral\s*89|avène|avene|bioderma|sensibio|uriage|embryolisse|first\s*aid\s*beauty|ultra\s*repair|kiehl'?s|clinique|estee\s*lauder|lancome|shiseido|sk-?ii|sulwhasoo|laneige|innisfree|cosrx|snail\s*mucin|beauty\s*of\s*joseon|torriden|anua\b|round\s*lab|mediheal|dr\.\s*jart|belif|tatcha|glow\s*recipe|summer\s*fridays|drunk\s*elephant|paula'?s\s*choice|the\s*ordinary|inkey\s*list|good\s*molecules|byoma|bubble\s*skincare|versed|pixi\s*skintreats|thayers|dickinson|biore|hada\s*labo|meishoku|theralogic|daiso|"
-        r"cleanser|face\s*wash|cleaning\s*balm|cleansing\s*oil|micellar\s*water|makeup\s*remover| Neutrogena\s*wipes|face\s*wipes|toner|essence|ampoule|serum|vitamin\s*c\s*serum|retinol|retinal|tretinoin|adapalene|differin|bakuchiol|hyaluronic\s*acid|niacinamide|salicylic\s*acid|bha\b|aha\b|glycolic\s*acid|lactic\s*acid|azelaic\s*acid|tranexamic|peptides?|ceramides?|centella|cica\b|tea\s*tree\s*oil|benzoyl\s*peroxide|panoxyl|clean\s*&\s*clear|clearasil|noxzema|stridex|oxy\s*pads|acne\s*patch|pimple\s*patch|mighty\s*patch|hero\s*cosmetics|peace\s*out|hydrocolloid|sheet\s*mask|clay\s*mask|eye\s*patch|grace\s*&\s*stella|peter\s*thomas\s*roth|"
+        r"cleanser|face\s*wash|cleaning\s*balm|cleansing\s*oil|micellar\s*water|makeup\s*remover|Neutrogena\s*wipes|face\s*wipes|toner|essence|ampoule|serum|vitamin\s*c\s*serum|retinol|retinal|tretinoin|adapalene|differin|bakuchiol|hyaluronic\s*acid|niacinamide|salicylic\s*acid|bha\b|aha\b|glycolic\s*acid|lactic\s*acid|azelaic\s*acid|tranexamic|peptides?|ceramides?|centella|cica\b|tea\s*tree\s*oil|benzoyl\s*peroxide|panoxyl|clean\s*&\s*clear|clearasil|noxzema|stridex|oxy\s*pads|acne\s*patch|pimple\s*patch|mighty\s*patch|hero\s*cosmetics|peace\s*out|hydrocolloid|sheet\s*mask|clay\s*mask|eye\s*patch|grace\s*&\s*stella|peter\s*thomas\s*roth|"
         r"sunscreen|sunblock|spf\s*\d+|mineral\s*sunscreen|zinc\s*oxide\s*spf|tinted\s*spf|after\s*sun|aloe\s*gel|self\s*tanner|jergens\s*natural\s*glow|st\.\s*tropez|bondi\s*sands|coppertone|banana\s*boat|hawaiian\s*tropic|australian\s*gold|sun\s*bum|blue\s*lizard|thinkbaby|thinksport|alba\s*botanica|ombrelle|anthelios|eltamd|supergoop|unseen\s*sunscreen|coola\b|Vacation\s*spf|lip\s*balm|chapstick|blistex|carmex|eos\b|burt'?s\s*bees|vaseline\s*lip|aquaphor\s*lip|laneige\s*lip|nivea\s*lip|maybelline\s*baby\s*lips|sun\s*bum\s*lip|"
         r"makeup|cosmetics?|foundation|concealer|tinted\s*moisturizer|bb\s*cream|cc\s*cream|it\s*cosmetics|primer|setting\s*powder|setting\s*spray|blush|bronzer|highlighter|contour|eyeshadow|eyeliner|mascara|lash\s*princess|sky\s*high|telescopic|falsies|false\s*lashes|ardell|kiss\s*lashes|lash\s*serum|grande\s*lash|babe\s*lash|rapid\s*lash|brow\s*pencil|brow\s*gel|nyx\b|e\.l\.f\.|milani|wet\s*n\s*wild|essence\s*makeup|catrice|maybelline|l'oreal\s*paris|revlon|covergirl|rimmel|physicians\s*formula|sally\s*hansen|essie|opi\b|nail\s*polish|nail\s*clipper|tweezers|twerman|tweezerman|eyelash\s*curler|makeup\s*brush|real\s*techniques|eco\s*tools|beautyblender|makeup\s*sponge|cotton\s*rounds|cotton\s*pads|swisspers|q-?tips|cotton\s*swabs|"
         r"toothpaste|whitening\s*paste|whitening\s*strips|crest\s*3d\s*white|colgate|total\b|optic\s*white|crest|pro-?health|scope\b|sensodyne|pronamel|parodontax|arm\s*&\s*hammer\s*paste|tom'?s\s*of\s*maine|hello\s*paste|boka\b|davids\s*paste|marvis|biotene|mouthwash|listerine|therabreath|act\s*rinse|cepacaol|floss|dental\s*floss|glide\s*floss|plackers|floss\s*picks|gum\s*soft-?picks|interdental\s*brush|proxabrush|tongue\s*scraper|toothbrush\s*heads|replacement\s*heads|denture\s*cleaner|polident|efffferdent|fixodent|seabond|night\s*guard|"
@@ -491,7 +678,7 @@ CATEGORY_RULES = {
         r"\b(pillow|bed\s*pillow|down\s*pillow|feather\s*pillow|memory\s*foam\s*pillow|cooling\s*pillow|body\s*pillow|throw\s*pillow|accent\s*pillow|squishmallow|sheet|bed\s*sheet|sheet\s*set|fitted\s*sheet|flat\s*sheet|flannel\s*sheet|microfiber\s*sheet|cotton\s*sheet|egyptian\s*cotton|pima\s*cotton|supima|percale|sateen|bamboo\s*sheet|linen\s*sheet|thread\s*count|\d{3,4}\s*tc\b|pillowcase|silk\s*pillowcase|blissy|mulberry\s*silk|blanket|weighted\s*blanket|fleece\s*blanket|muslin\s*blanket|throw\b|plush\s*throw|faux\s*fur\s*throw|knitted\s*throw|heated\s*throw|electric\s*blanket|heated\s*mattress\s*pad|duvet|duvet\s*cover|down\s*duvet|comforter|down\s*alternative|quilt|coverlet|bedspread|bed\s*in\s*a\s*bag|mattress|innerspring|hybrid\s*mattress|pocket\s*coil|sealy|posturepedic|serta|perfect\s*sleeper|simmons|beautyrest|stearns\s*&\s*foster|kingsdown|novaform|casper|purple\s*mattress|ghostbed|nectar\s*mattress|endy\b|douglas\s*mattress|silk\s*&\s*snow|tempur-?pedic|mattress\s*pad|mattress\s*topper|mattress\s*protector|encasement|allergen\s*barrier|memory\s*foam|gel\s*foam|"
         r"towel|bath\s*towel|bath\s*sheet|hand\s*towel|washcloth|face\s*cloth|beach\s*towel|turkish\s*towel|microfiber\s*hair\s*towel|charisma\s*towel|loftex|grand\s*patrician|bath\s*mat|memory\s*foam\s*mat|chenille\s*mat|diatomaceous\s*mat|stone\s*bath\s*mat|shower\s*curtain|shower\s*liner|shower\s*rings|shower\s*caddy|tension\s*pole|shower\s*head|rain\s*shower|handheld\s*shower|filtered\s*shower|waterpik\s*shower|moen|kohler|delta\s*faucet|grohe|hansgrohe|pfister|american\s*standard|kraus|water\s*ridge|faucet|kitchen\s*faucet|bathroom\s*faucet|vanity|medicine\s*cabinet|toilet\b|one-?piece\s*toilet|two-?piece\s*toilet|elongated\s*toilet|bidet|bidet\s*seat|washlet|brondell|swash|toto\b|bio\s*bidet|tushy|plunger|toilet\s*brush|"
         r"rug\b|area\s*rug|shag\s*rug|oriental\s*rug|persian\s*rug|jute\s*rug|outdoor\s*rug|washable\s*rug|ruggable|loloi|nourison|safavieh|thomasville\s*rug|runner|hallway\s*runner|stair\s*tread|doormat|welcome\s*mat|coir\s*mat|scraper\s*mat|anti-?fatigue\s*mat|kitchen\s*mat|monoprice\s*mat|curtain|drape|drapery|window\s*panel|sheer\s*curtain|blackout\s*curtain|thermal\s*curtain|curtain\s*rod|blind\b|roller\s*shade|cellular\s*shade|roman\s*shade|faux\s*wood\s*blind|shutters|"
-        r"hanger|velvet\s*hanger|wood\s*hanger|pant\s*hanger|storage\s*bin|storage\s*box|storage\s*tote|clear\s*bin|underbed\s*storage|greenmade|insta-?crate|collapsible\s*crate|sterilite|iris\s*storage|rubbermaid\s*roughneck|actionpacker|deck\s*box|keter|suncast|lifetime\s*shed|basket|woven\s*basket|wire\s*basket|seagrass\s*basket|hamper|laundry\s*hamper|laundry\s*basket|laundry\s*sorter|drying\s*rack|clothesline|ironing\s*board|brabantia|organizer|drawer\s*organizer|closet\s*organizer|hanging\s*organizer| turntable\s*organizer|lazy\s*susan|spice\s*rack|over\s*the\s*door|command\s*center|shoe\s*rack|shoe\s*bench|shoe\s*cabinet|coat\s*rack|hall\s*tree|umbrella\s*stand|shelving|wire\s*shelving|storage\s*rack|utility\s*rack|heavy\s*duty\s*rack|garage\s*rack|overhead\s*storage|Trinity\s*rack|gorilla\s*rack|whalen|gladiator|safe\b|fire\s*safe|gun\s*safe|security\s*safe|lockbox|sentrysafe|first\s*alert\s*safe|browning\s*safe|sanctuary\s*safe|"
+        r"hanger|velvet\s*hanger|wood\s*hanger|pant\s*hanger|storage\s*bin|storage\s*box|storage\s*tote|clear\s*bin|underbed\s*storage|greenmade|insta-?crate|collapsible\s*crate|sterilite|iris\s*storage|rubbermaid\s*roughneck|actionpacker|deck\s*box|keter|suncast|lifetime\s*shed|basket|woven\s*basket|wire\s*basket|seagrass\s*basket|hamper|laundry\s*hamper|laundry\s*basket|laundry\s*sorter|drying\s*rack|clothesline|ironing\s*board|brabantia|organizer|drawer\s*organizer|closet\s*organizer|hanging\s*organizer|turntable\s*organizer|lazy\s*susan|spice\s*rack|over\s*the\s*door|command\s*center|shoe\s*rack|shoe\s*bench|shoe\s*cabinet|coat\s*rack|hall\s*tree|umbrella\s*stand|shelving|wire\s*shelving|storage\s*rack|utility\s*rack|heavy\s*duty\s*rack|garage\s*rack|overhead\s*storage|Trinity\s*rack|gorilla\s*rack|whalen|gladiator|safe\b|fire\s*safe|gun\s*safe|security\s*safe|lockbox|sentrysafe|first\s*alert\s*safe|browning\s*safe|sanctuary\s*safe|"
         r"lamp\b|floor\s*lamp|torchiere|arc\s*lamp|table\s*lamp|bedside\s*lamp|touch\s*lamp|desk\s*lamp|task\s*lamp|architect\s*lamp|ottlite|salt\s*lamp|lava\s*lamp|sconce|wall\s*light|pendant\s*light|chandelier|flush\s*mount|vanity\s*light|track\s*lighting|shop\s*light|work\s*light|under\s*cabinet\s*light|puck\s*light|motion\s*sensor\s*light|night\s*light|book\s*light|string\s*light|edison\s*bulb|cafe\s*lights|solar\s*lights|pathway\s*lights|landscape\s*lighting|rope\s*light|led\s*strip|fairy\s*lights|flashlight|tactical\s*flashlight|rechargeable\s*flashlight|duracell\s*flashlight|coast\s*flashlight|olight|fenix\s*light|maglite|lantern|camping\s*lantern|headlamp|petzl|black\s*diamond\s*lamp|"
         r"candle|scented\s*candle|soy\s*candle|3-?wick|jar\s*candle|pillar\s*candle|tea\s*light|flameless\s*candle|led\s*candle|candle\s*warmer|yankee\s*candle|woodwick|chesapeake\s*bay|sand\s*\+\s*fog|dw\s*home|voluspa|nest\s*candle|diptyque|bath\s*&\s*body\s*works|village\s*candle|diffuser|reed\s*diffuser|ultrasonic\s*diffuser|aroma\s*diffuser|vitruvi|saje\b|essential\s*oil|lavender\s*oil|peppermint\s*oil|eucalyptus\s*oil|mirror|full\s*length\s*mirror|wall\s*mirror|vanity\s*mirror|lighted\s*mirror|simplehuman\s*mirror|clock|wall\s*clock|alarm\s*clock|atomic\s*clock|frame|picture\s*frame|photo\s*frame|collage\s*frame|poster\s*frame|shadow\s*box|wall\s*art|canvas\s*print|metal\s*art|sign\b|vase\b|artificial\s*plant|faux\s*plant|faux\s*tree|fiddle\s*leaf|olive\s*tree|monstera|succulent|wreath|garland|"
         r"desk\b|standing\s*desk|sit-?stand|electric\s*desk|writing\s*desk|computer\s*desk|l-?shaped\s*desk|corner\s*desk|lap\s*desk|tresanti|flexispot|uplift|branch\s*ergonomic|chair|office\s*chair|mesh\s*chair|task\s*chair|executive\s*chair|ergonomic\s*chair|herman\s*miller|aeron|embody|steelcase|leap\b|secretlab|gaming\s*chair|dps\s*gaming|la-?z-?boy|true\s*innovations|accent\s*chair|armchair|club\s*chair|swivel\s*chair|papasan|bean\s*bag|lovesac|dining\s*chair|parsons\s*chair|folding\s*chair|stakmore|cosco\s*chair|recliner|power\s*recliner|lift\s*chair|glider|rocking\s*chair|ottoman|storage\s*ottoman|pouf|footstool|bench\b|storage\s*bench|entryway\s*bench|bar\s*stool|counter\s*stool|swivel\s*stool|sofa|couch|sectional|modular\s*sofa|sleeper\s*sofa|sofa\s*bed|loveseat|chaise|futon|daybed|thomasville|aidan\s*&\s*ivy|gilman\s*creek|natuzzi|ashley\s*furniture|west\s*elm|crate\s*&\s*barrel|pottery\s*barn|article\b|structube|ikea|cozey|"
@@ -918,6 +1105,18 @@ def update_price_db(prev_state, target_items, valid_range):
     return db
 
 
+def price_drop_from(it: Item, price_db: dict, date_label: str):
+    """Previous price if this item's price fell in the current post vs the last time we logged a
+    different price for it (history only grows when the price changes); otherwise None."""
+    if it.price is None:
+        return None
+    hist = (price_db.get(it.ident) or {}).get("history") or []
+    if len(hist) < 2 or hist[-1].get("date") != date_label or hist[-1].get("price") != it.price:
+        return None
+    before = hist[-2].get("price")
+    return before if before is not None and before > it.price else None
+
+
 def is_all_time_low(it: Item, price_db: dict) -> bool:
     if it.price is None:
         return False
@@ -1210,31 +1409,121 @@ def week_marks(today: date):
     return monday, monday + timedelta(days=4), monday + timedelta(days=6)
 
 
-def hunt_needs(now: datetime, prev: dict) -> set:
-    """Which posts are we still waiting for, right now? Empty set = don't poll."""
-    monday, friday, sunday = week_marks(now.date())
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    d = date(year, month, 1)
+    d += timedelta(days=(weekday - d.weekday()) % 7)
+    return d + timedelta(weeks=n - 1)
+
+
+def special_periods(year: int):
+    black_friday = _nth_weekday(year, 11, 3, 4) + timedelta(days=1)  # day after US Thanksgiving
+    spans = [
+        (black_friday - timedelta(days=4), black_friday + timedelta(days=5)),  # BF week -> past Cyber Monday
+        (date(year, 12, 20), date(year + 1, 1, 5)),  # Christmas, Boxing Week, New Year
+        (date(year, 1, 1), date(year, 1, 5)),  # tail of last year's holiday span
+    ]
+    for chunk in os.getenv("EXTRA_SPECIAL_DATES", "").split(","):  # e.g. 2027-04-02:2027-04-06
+        a, _, b = chunk.strip().partition(":")
+        da, db = _iso_date(a), _iso_date(b or a)
+        if da and db:
+            spans.append((da, db))
+    return spans
+
+
+def is_special_period(d: date) -> bool:
+    return any(a <= d <= b for a, b in special_periods(d.year))
+
+
+def hunt_needs(now: datetime, prev: dict):
+    """(need, recheck): posts still missing this week, and - in holiday weeks only - posts captured within
+    the last RECHECK_DAYS days that we glance at hourly in case a second update replaces them.
+    Both empty = don't poll, and no request is made to CocoWest."""
+    today = now.date()
+    monday, friday, sunday = week_marks(today)
     prog = state_progress(prev)
-    need = set()
-    if in_window(now, MONDAY_WINDOWS) and not have_current(*prog["monday"], monday, monday):
-        need.add("monday")
-    if in_window(now, WEEKEND_WINDOWS) and not have_current(*prog["weekend"], sunday, friday):
-        need.add("weekend")
-    return need
+    special = is_special_period(today)
+    windows = {
+        "monday": SPECIAL_MONDAY_WINDOWS if special else MONDAY_WINDOWS,
+        "weekend": SPECIAL_WEEKEND_WINDOWS if special else WEEKEND_WINDOWS,
+    }
+    floors = {"monday": (monday, monday), "weekend": (sunday, friday)}
+    need, recheck = set(), set()
+    for kind in ("monday", "weekend"):
+        if not in_window(now, windows[kind]):
+            continue
+        if not have_current(*prog[kind], *floors[kind]):
+            need.add(kind)
+        elif special and RECHECK_DAYS > 0 and now.minute < 30:  # hourly, not every run
+            seen = prog[kind][1]  # date we captured it; unknown (old state.json) = don't re-check
+            if seen and seen >= today - timedelta(days=RECHECK_DAYS - 1):
+                recheck.add(kind)
+    return need, recheck
 
 
-def posts_ready(need, monday_url, weekend_url, ranges, prev, today) -> set:
-    """Of the posts we're waiting for, which are on the homepage now?"""
+def posts_ready(need, recheck, cands, prev, today) -> set:
+    """Of the posts we're watching, which have a fresh (or, for re-checks, changed) post online now?
+    `cands` is {kind: (url, date_range)}."""
     monday, _friday, sunday = week_marks(today)
+    floors = {"monday": monday, "weekend": sunday}
+    prev_urls = {
+        "monday": prev.get("flyer_url"),
+        "weekend": prev.get("weekend_post_url") or prev.get("weekend_url"),
+    }
+    prog = state_progress(prev)
     ready = set()
-    if "monday" in need and monday_url:
-        rng = ranges.get("monday")
-        if (rng and rng[1] >= monday) or (not rng and monday_url != prev.get("flyer_url")):
-            ready.add("monday")
-    if "weekend" in need and weekend_url:
-        rng = ranges.get("weekend")
-        if (rng and rng[1] >= sunday) or (not rng and weekend_url != prev.get("weekend_url")):
-            ready.add("weekend")
+    for kind in need | recheck:
+        url, rng = cands.get(kind) or (None, None)
+        if not url:
+            continue
+        fresh = rng[1] >= floors[kind] if rng else url != prev_urls[kind]
+        if kind in recheck:  # already captured this week: only a different post / date range counts
+            fresh = fresh and (url != prev_urls[kind] or bool(rng and rng != prog[kind][0]))
+        if fresh:
+            ready.add(kind)
     return ready
+
+
+def maybe_alert_missing(now: datetime, need, cands, reason: str = "") -> None:
+    """Email once per 15-minute slot (8 pm) when a weekly post is still not captured, so a missed
+    post is noticed the same evening instead of weeks later. MISSING_ALERT=0 turns it off."""
+    if os.getenv("MISSING_ALERT", "1") == "0":
+        return
+    mins = now.hour * 60 + now.minute
+    if not (ALERT_AT_MIN <= mins < ALERT_AT_MIN + ALERT_SLOT_MIN):
+        return
+    late = [k for k in sorted(need) if now.weekday() in ALERT_DAYS[k]]
+    if not late:
+        return
+    sent_before = {}
+    try:
+        sent_before = json.loads(ALERT_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    keys = {k: f"{now.date().isoformat()}:{k}" for k in late}
+    late = [k for k in late if keys[k] not in sent_before]
+    if not late:
+        print("[alert] already sent today; not emailing again")
+        return
+    names = {"monday": "Monday sales post", "weekend": "weekend update"}
+    lines = [f"Still waiting for: {', '.join(names[k] for k in late)} ({now:%a %b %d, %H:%M} Vancouver)."]
+    if reason:
+        lines.append(f"Last problem: {reason}")
+    for k in late:
+        url, rng = cands.get(k) or (None, None)
+        lines.append(f"- {names[k]}: newest post seen is {url or 'none'} {fmt_range(rng).replace('&ndash;', '-') if rng else ''}".rstrip())
+    lines += [
+        "",
+        f"Check: {ALL_POSTS_URL}",
+        "If it IS posted, re-run the workflow manually (optionally with MONDAY_URL / WEEKEND_URL set).",
+    ]
+    if send_email(f"CocoWest: {', '.join(late)} post not captured yet", "\n".join(lines)):
+        cutoff = (now.date() - timedelta(days=14)).isoformat()
+        sent_before = {k: v for k, v in sent_before.items() if k[:10] >= cutoff}
+        sent_before.update({keys[k]: now.isoformat(timespec="minutes") for k in late})
+        try:
+            ALERT_STATE_FILE.write_text(json.dumps(sent_before), encoding="utf-8")
+        except OSError as exc:
+            print(f"[alert] could not save {ALERT_STATE_FILE}: {exc!r}", file=sys.stderr)
 
 
 def set_output(name: str, value: str) -> None:
@@ -1311,6 +1600,8 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .list-bar { max-width:1200px; margin:0 auto; padding:.55rem .8rem .2rem; display:flex; flex-wrap:wrap; align-items:center; gap:.35rem; }
   .list-sum { font-size:.82rem; font-weight:700; margin-right:auto; }
 
+  .late-note { background:#fff3bf; color:#5f3b00; border:1px solid #fcc419; border-radius:8px; padding:6px 10px;
+    margin:0 0 .45rem; font-size:.82rem; font-weight:600; }
   .meta { max-width:1200px; margin:.5rem auto .35rem; padding:0 .8rem; color:var(--muted); font-size:.78rem; line-height:1.45; }
   .meta a { color:inherit; }
 
@@ -1341,10 +1632,11 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .new-tag.custom { background:#6f42c1; }
   .card.is-carryover .new-tag { position:static; align-self:flex-start; margin:.55rem 0 0 .7rem; }
   .tags-right { top:8px; right:8px; display:flex; flex-direction:column; align-items:flex-end; gap:4px; }
-  .disc-tag, .atl-tag, .clr-tag { color:#fff; font-size:.74rem; font-weight:800; line-height:1.3; padding:2px 8px;
+  .disc-tag, .atl-tag, .clr-tag, .drop-tag { color:#fff; font-size:.74rem; font-weight:800; line-height:1.3; padding:2px 8px;
                                   border-radius:999px; box-shadow:0 1px 4px rgba(0,0,0,.4); white-space:nowrap; }
   .disc-tag { background:var(--danger); }
   .atl-tag { background:#f76707; }
+  .drop-tag { background:#2b8a3e; }
   .clr-tag { background:#7048e8; }
 
   .card a { display:block; width:100%; }
@@ -1385,6 +1677,11 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .hist-list { list-style:none; padding:0; margin:.8rem 0 0; }
   .hist-item { display:flex; justify-content:space-between; padding:.5rem 0; border-bottom:1px solid var(--line); font-size:.85rem; }
 
+  .toast { position:fixed; left:50%; transform:translateX(-50%); z-index:60; display:flex; align-items:center; gap:.9rem;
+    bottom:calc(4.2rem + env(safe-area-inset-bottom,0px)); max-width:92vw; background:#212529; color:#fff; padding:.55rem .95rem;
+    border-radius:10px; font-size:.85rem; font-weight:600; box-shadow:0 4px 16px rgba(0,0,0,.35); }
+  .toast[hidden] { display:none; }
+  .toast button { background:none; border:0; padding:0; color:#74c0fc; font-weight:800; font-size:.85rem; cursor:pointer; }
   .top-btn { position:fixed; right:calc(.8rem + env(safe-area-inset-right,0px)); bottom:calc(.8rem + env(safe-area-inset-bottom,0px));
              width:2.8rem; height:2.8rem; border-radius:50%; border:none; background:var(--accent); color:var(--on-accent);
              font-size:1.4rem; font-weight:700; line-height:1; cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,.35);
@@ -1400,7 +1697,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
     .sort-select { font-size:.71rem; padding:.2rem .4rem; }
     .grid { padding:0 .5rem; gap:.5rem; }
     .grid.c2 .card figcaption { font-size:.73rem; padding:.38rem .45rem; }
-    .grid.c2 .new-tag, .grid.c2 .disc-tag, .grid.c2 .atl-tag, .grid.c2 .clr-tag { font-size:.64rem; padding:1px 6px; }
+    .grid.c2 .new-tag, .grid.c2 .disc-tag, .grid.c2 .atl-tag, .grid.c2 .clr-tag, .grid.c2 .drop-tag { font-size:.64rem; padding:1px 6px; }
     .grid.c2 .new-tag { top:5px; left:5px; }
     .grid.c2 .tags-right { top:5px; right:5px; gap:3px; }
     .grid.c2 .card-footer { padding:.32rem .45rem .45rem; font-size:.71rem; }
@@ -1455,6 +1752,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
     __NEW_BTN__
     <button class="chip" id="sale-toggle" type="button" aria-pressed="false">&#128293; Sale (__SALE_COUNT__)</button>
     __ATL_BTN__
+    __DROP_BTN__
     <button class="chip" id="clr-toggle" type="button" aria-pressed="false">&#127991;&#65039; .97 (__CLR_COUNT__)</button>
     <button class="chip" id="week-cycle" type="button" title="Cycle: All -> Ends this week -> Hide ending this week">&#9200; Ends This Wk (0)</button>
     <button class="chip" id="exp-toggle" type="button" aria-pressed="false" hidden>&#128584; Hide Expired (0)</button>
@@ -1473,6 +1771,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
     <button class="chip danger" id="clear-list" type="button">Clear</button>
   </div>
 <div class="meta">
+  <div class="late-note" id="late-note" hidden></div>
   &#128205; Store Location: <b>__LOCATION__</b><br>
   __VALID_LINE__
   Showing <b id="shown-count">__TOTAL__</b> of <b>__TOTAL__</b> items &middot; updated __STAMP__<br>
@@ -1494,6 +1793,7 @@ __CARDS__
   </div>
 </div>
 
+<div class="toast" id="toast" role="status" aria-live="polite" hidden><span id="toast-msg"></span><button type="button" id="toast-undo" hidden>Undo</button></div>
 <button class="top-btn" id="top-btn" type="button" aria-label="Back to top" title="Back to top">&#8593;</button>
 <script>
 window.__PAGE_HIST__ = __EMBEDDED_HIST__;
@@ -1501,6 +1801,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   var STORE_KEY = 'cocowest_saved_v2';
   var LEGACY_LIST_KEY = 'cocowest_shopping_list';
   var COLS_KEY = 'cocowest_cols';
+  var SORT_KEY = 'cocowest_sort';
   var HIDE_EXP_KEY = 'cocowest_hide_expired';
   var NO_IMG_KEY = 'cocowest_no_img';
   var TAX_KEY = 'cocowest_bc_tax';
@@ -1573,6 +1874,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   var newBtn = document.getElementById('new-toggle');
   var saleBtn = document.getElementById('sale-toggle');
   var atlBtn = document.getElementById('atl-toggle');
+  var dropBtn = document.getElementById('drop-toggle');
   var clrBtn = document.getElementById('clr-toggle');
   var weekCycleBtn = document.getElementById('week-cycle');
   var expBtn = document.getElementById('exp-toggle');
@@ -1591,6 +1893,30 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   var clearGotBtn = document.getElementById('clear-got');
   var copyBtn = document.getElementById('copy-list');
   var shareBtn = document.getElementById('share-list');
+
+  // ---- toast with optional Undo (replaces blocking alert/confirm dialogs)
+  var toastEl = document.getElementById('toast');
+  var toastMsg = document.getElementById('toast-msg');
+  var toastUndo = document.getElementById('toast-undo');
+  var toastTimer = null, undoFn = null;
+  function hideToast() { toastEl.hidden = true; undoFn = null; clearTimeout(toastTimer); }
+  function showToast(msg, undo) {
+    clearTimeout(toastTimer);
+    toastMsg.textContent = msg;
+    undoFn = undo || null;
+    toastUndo.hidden = !undo;
+    toastEl.hidden = false;
+    toastTimer = setTimeout(hideToast, undo ? 8000 : 2500);
+  }
+  toastUndo.addEventListener('click', function () { var f = undoFn; hideToast(); if (f) f(); });
+  function snapshotSaved() { return JSON.parse(JSON.stringify(savedMap)); }
+  function restoreSaved(snap) {
+    Object.keys(savedMap).forEach(function (k) { delete savedMap[k]; });
+    Object.keys(snap).forEach(function (k) { savedMap[k] = snap[k]; });
+    save(STORE_KEY, savedMap);
+    Object.keys(cardMetaMap).forEach(function (id) { syncCardControls(cardMetaMap[id].el, id); });
+    render();
+  }
   var clearBtn = document.getElementById('clear-list');
   var resetBtn = document.getElementById('reset-btn');
   var topBtn = document.getElementById('top-btn');
@@ -1661,7 +1987,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
 
   var state = {
     viewMode: 'all', // 'all' | 'cart' | 'next'
-    newOnly: false, saleOnly: false, atlOnly: false, clrOnly: false,
+    newOnly: false, saleOnly: false, atlOnly: false, clrOnly: false, dropOnly: false,
     weekMode: 0, // 0 = off, 1 = only ending this week, 2 = hide ending this week
     hideExp: !!load(HIDE_EXP_KEY, false), hideRep: false,
     noImg: !!load(NO_IMG_KEY, false), bcTax: !!load(TAX_KEY, false),
@@ -1845,6 +2171,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       isNew: el.classList.contains('is-new'),
       isSale: el.classList.contains('is-sale'),
       isAtl: el.classList.contains('is-atl'),
+      isDrop: el.classList.contains('is-drop'),
       isClr: el.classList.contains('is-clr'),
       isExp: el.classList.contains('is-expired'),
       isWeek: el.getAttribute('data-week') === '1',
@@ -2195,6 +2522,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
                (!state.newOnly || m.isNew) &&
                (!state.saleOnly || m.isSale) &&
                (!state.atlOnly || m.isAtl) &&
+               (!state.dropOnly || m.isDrop) &&
                (!state.clrOnly || m.isClr) &&
                (state.weekMode !== 1 || m.isWeek) &&
                (state.weekMode !== 2 || !m.isWeek) &&
@@ -2214,12 +2542,13 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     setToggle(newBtn, state.newOnly);
     setToggle(saleBtn, state.saleOnly);
     setToggle(atlBtn, state.atlOnly);
+    setToggle(dropBtn, state.dropOnly);
     setToggle(clrBtn, state.clrOnly);
     updateWeekBtnLabel();
     setToggle(expBtn, state.hideExp);
     setToggle(repBtn, state.hideRep);
 
-    var activeFilters = (state.newOnly ? 1 : 0) + (state.saleOnly ? 1 : 0) + (state.atlOnly ? 1 : 0) +
+    var activeFilters = (state.newOnly ? 1 : 0) + (state.saleOnly ? 1 : 0) + (state.atlOnly ? 1 : 0) + (state.dropOnly ? 1 : 0) +
       (state.clrOnly ? 1 : 0) + (state.weekMode ? 1 : 0) + (state.hideExp ? 1 : 0) +
       (state.hideRep ? 1 : 0) + (state.activeCat ? 1 : 0);
     filtersCount.textContent = activeFilters ? ' (' + activeFilters + ')' : '';
@@ -2262,17 +2591,21 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
 
   // Import shared links (#list=...)
   (function importShared() {
-    var m = /[#&]list=([0-9a-z.]+)/.exec(location.hash || '');
+    var m = /[#&]list=([0-9a-z._]+)/.exec(location.hash || '');
     if (!m) return;
-    var ids = [];
-    m[1].split('.').forEach(function (h) { if (hashToIdent[h]) ids.push(hashToIdent[h]); });
+    var ids = [], gotIds = {};
+    m[1].split('.').forEach(function (h) {
+      var isGot = h.charAt(h.length - 1) === '_';  // old links without the marker still work
+      if (isGot) h = h.slice(0, -1);
+      if (hashToIdent[h]) { ids.push(hashToIdent[h]); if (isGot) gotIds[hashToIdent[h]] = true; }
+    });
     try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
     if (!ids.length) return;
     if (!window.confirm('Add ' + ids.length + ' shared item' + (ids.length === 1 ? '' : 's') + ' to your Cart?')) return;
     ids.forEach(function (id) {
       var cm = cardMetaMap[id];
       if (cm) {
-        savedMap[id] = extractCardData(cm.el, 'cart', 1, false);
+        savedMap[id] = extractCardData(cm.el, 'cart', 1, !!gotIds[id]);
         syncCardControls(cm.el, id);
       }
     });
@@ -2289,7 +2622,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
 
   function shareUrl() {
     var base = location.href.split('#')[0];
-    var hashes = activeBucketItems().map(function (it) { return hashStr(it.id); });
+    var hashes = activeBucketItems().map(function (it) { return hashStr(it.id) + (it.data.got ? '_' : ''); });
     return base + '#list=' + hashes.join('.');
   }
 
@@ -2303,7 +2636,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       var qStr = (d.qty && d.qty > 1) ? (d.qty + 'x ') : '';
       var pStr = (d.price !== null && d.price !== undefined) ? (' - $' + (d.price * (d.qty || 1)).toFixed(2)) : '';
       if (d.price !== null && d.price !== undefined) sum += d.price * (d.qty || 1);
-      var check = d.got ? '[x] ' : '[ ] ';
+      var check = d.got ? '\u2705 ' : '\u2B1C ';
       lines.push(check + qStr + d.name + pStr);
     });
     lines.push('Total: $' + sum.toFixed(2));
@@ -2335,7 +2668,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       return;
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url).then(function () { window.alert('Share link copied to clipboard.'); });
+      navigator.clipboard.writeText(url).then(function () { showToast('Share link copied'); });
     } else {
       window.prompt('Copy share link:', url);
     }
@@ -2351,6 +2684,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   });
   if (newBtn) newBtn.addEventListener('click', function () { state.newOnly = !state.newOnly; render(); });
   if (atlBtn) atlBtn.addEventListener('click', function () { state.atlOnly = !state.atlOnly; render(); });
+  if (dropBtn) dropBtn.addEventListener('click', function () { state.dropOnly = !state.dropOnly; render(); });
   if (repBtn) repBtn.addEventListener('click', function () { state.hideRep = !state.hideRep; render(); });
   saleBtn.addEventListener('click', function () { state.saleOnly = !state.saleOnly; render(); });
   clrBtn.addEventListener('click', function () { state.clrOnly = !state.clrOnly; render(); });
@@ -2386,18 +2720,21 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     render();
   });
   clearGotBtn.addEventListener('click', function () {
+    var snap = snapshotSaved(), n = 0;
     Object.keys(savedMap).forEach(function (id) {
       if (savedMap[id].status === 'cart' && savedMap[id].got) {
-        delete savedMap[id];
+        delete savedMap[id]; n++;
         if (cardMetaMap[id]) syncCardControls(cardMetaMap[id].el, id);
       }
     });
     save(STORE_KEY, savedMap);
     render();
+    if (n) showToast('Cleared ' + n + ' got-it item' + (n === 1 ? '' : 's'), function () { restoreSaved(snap); });
   });
 
   sortSel.addEventListener('change', function () {
     state.sort = sortSel.value;
+    save(SORT_KEY, state.sort);
     applySort();
     render();
   });
@@ -2425,6 +2762,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     state.newOnly = false;
     state.saleOnly = false;
     state.atlOnly = false;
+    state.dropOnly = false;
     state.clrOnly = false;
     state.weekMode = 0;
     state.hideExp = false;
@@ -2432,6 +2770,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     state.activeCat = '';
     state.sort = 'default';
     sortSel.value = 'default';
+    save(SORT_KEY, 'default');
     save(HIDE_EXP_KEY, false);
     applySort();
     render();
@@ -2440,16 +2779,18 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   clearBtn.addEventListener('click', function () {
     var target = state.viewMode === 'next' ? 'next' : 'cart';
     var label = target === 'next' ? 'Next Week list' : 'Cart';
-    if (!window.confirm('Clear all items from your ' + label + '?')) return;
+    var snap = snapshotSaved(), n = 0;
     Object.keys(savedMap).forEach(function (id) {
       if (savedMap[id].status === target) {
-        delete savedMap[id];
+        delete savedMap[id]; n++;
         if (cardMetaMap[id]) syncCardControls(cardMetaMap[id].el, id);
       }
     });
+    if (!n) return;
     save(STORE_KEY, savedMap);
     state.viewMode = 'all';
     render();
+    showToast('Cleared ' + n + ' item' + (n === 1 ? '' : 's') + ' from your ' + label, function () { restoreSaved(snap); });
   });
 
   function setCols(n) {
@@ -2496,8 +2837,68 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     } else { window.prompt('Copy into category_overrides.json:', text); }
   });
 
+  var savedSort = load(SORT_KEY, 'default');
+  if (Array.prototype.some.call(sortSel.options, function (o) { return o.value === savedSort; })) {
+    sortSel.value = savedSort;
+    state.sort = savedSort;
+  }
+
+  // "/" jumps to search (desktop)
+  document.addEventListener('keydown', function (e) {
+    var tag = ((document.activeElement || {}).tagName || '').toUpperCase();
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+      e.preventDefault();
+      q.focus();
+    }
+  });
+
+  // Keep the screen awake while the Cart is open (in-store shopping); released as soon as you leave it.
+  var wakeLock = null, wakePending = false;
+  function syncWakeLock() {
+    if (!('wakeLock' in navigator)) return;
+    var want = state.viewMode === 'cart' && document.visibilityState === 'visible';
+    if (want && !wakeLock && !wakePending) {
+      wakePending = true;
+      navigator.wakeLock.request('screen').then(function (l) {
+        wakePending = false;
+        wakeLock = l;
+        l.addEventListener('release', function () { if (wakeLock === l) wakeLock = null; });
+        if (state.viewMode !== 'cart') syncWakeLock();
+      }).catch(function () { wakePending = false; });
+    } else if (!want && wakeLock) {
+      var l2 = wakeLock; wakeLock = null;
+      l2.release().catch(function () {});
+    }
+  }
+  document.addEventListener('visibilitychange', syncWakeLock);
+  var baseRender = render;
+  render = function () { baseRender.apply(null, arguments); syncWakeLock(); };
+
   applySort();
   render();
+})();
+</script>
+<script type="application/json" id="post-status">__POST_STATUS__</script>
+<script>
+(function () {
+  // Banner when this week's post should be up but hasn't been captured yet (times are Vancouver time).
+  var el = document.getElementById('late-note'), raw = document.getElementById('post-status');
+  if (!el || !raw) return;
+  var st; try { st = JSON.parse(raw.textContent); } catch (e) { return; }
+  var parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Vancouver', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' }).formatToParts(new Date());
+  var p = {}; parts.forEach(function (x) { p[x.type] = x.value; });
+  var wd = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 }[p.weekday];
+  if (wd === undefined) return;
+  var mins = (+p.hour) * 60 + (+p.minute);
+  var base = Date.UTC(+p.year, +p.month - 1, +p.day - wd);
+  function iso(offset) { return new Date(base + offset * 86400000).toISOString().slice(0, 10); }
+  var monday = iso(0), friday = iso(4), late = [];
+  if (!st.stale && (wd >= 1 || mins >= 15 * 60) && (!st.monday || st.monday < monday)) late.push('Monday sales post');
+  if (((wd === 4 && mins >= 13 * 60) || wd === 5 || wd === 6) && (!st.weekend || st.weekend < friday)) late.push('weekend update');
+  if (!late.length) return;
+  el.textContent = '\u23F3 This week\u2019s ' + late.join(' and ') + ' hasn\u2019t been captured yet \u2013 you\u2019re seeing the last one. It\u2019s checked automatically.';
+  el.hidden = false;
 })();
 </script>
 </body>
@@ -2526,6 +2927,7 @@ def render_html(
     valid_range=None,
     stale=False,
     price_db=None,
+    post_status=None,
 ) -> str:
     stamp = datetime.now(ZoneInfo("America/Vancouver")).strftime("%b %d, %I:%M %p")
     esc = html.escape
@@ -2538,6 +2940,8 @@ def render_html(
     new_count = len(exclusive_urls)
     repeat_count = sum(1 for i in items if i.ident in seen_ids)
     atl_ids = {i.ident for i in items if is_all_time_low(i, price_db)}
+    date_label = valid_range[0].isoformat() if valid_range else datetime.now(TZ).strftime("%Y-%m-%d")
+    drop_from = {i.ident: pf for i in items if (pf := price_drop_from(i, price_db, date_label))}
     atl_count = len(atl_ids)
 
     cat_counts = Counter(i.category for i in items)
@@ -2571,6 +2975,11 @@ def render_html(
         source_url = monday_url
         source_name = "Monday Sales Post"
 
+    drop_btn_html = (
+        f'<button class="chip" id="drop-toggle" type="button" aria-pressed="false" title="Cheaper than the last price we logged">&#9660; Price Drops ({len(drop_from)})</button>'
+        if drop_from
+        else ""
+    )
     atl_btn_html = (
         f'<button class="chip" id="atl-toggle" type="button" aria-pressed="false" title="Lowest recorded price in your database">&#128293; All-Time Low ({atl_count})</button>'
         if atl_count
@@ -2604,6 +3013,8 @@ def render_html(
             classes.append("is-sale")
         if is_atl:
             classes.append("is-atl")
+        if i.ident in drop_from:
+            classes.append("is-drop")
         class_str = " ".join(classes)
 
         attrs = (
@@ -2632,9 +3043,15 @@ def render_html(
         clr_tag = (
             '<div class="clr-tag">&#127991;&#65039; .97</div>' if i.clearance else ""
         )
+        was = drop_from.get(i.ident)
+        drop_tag = (
+            f'<div class="drop-tag" title="Lower than the last price we logged">&#9660; was ${was:,.2f}</div>'
+            if was is not None
+            else ""
+        )
         right_tags = (
-            f'<div class="tags-right">{disc_tag}{atl_tag}{clr_tag}</div>'
-            if (i.disc_pct or is_atl or i.clearance)
+            f'<div class="tags-right">{disc_tag}{drop_tag}{atl_tag}{clr_tag}</div>'
+            if (i.disc_pct or is_atl or i.clearance or was is not None)
             else ""
         )
         end_badge = '<span class="end-badge" hidden></span>' if i.end_date else ""
@@ -2680,9 +3097,11 @@ def render_html(
         .replace("__CLR_COUNT__", str(clr_count))
         .replace("__NEW_BTN__", new_btn_html)
         .replace("__ATL_BTN__", atl_btn_html)
+        .replace("__DROP_BTN__", drop_btn_html)
         .replace("__REPEAT_BTN__", repeat_btn_html)
         .replace("__CAT_BTNS__", cat_btns_html)
         .replace("__LOCATION__", esc(store_location or "Metro Vancouver Area"))
+        .replace("__POST_STATUS__", json.dumps(post_status or {}))
         .replace("__VALID_LINE__", valid_line)
         .replace("__STAMP__", stamp)
         .replace("__SOURCE_URL__", esc(source_url, quote=True))
@@ -2706,55 +3125,85 @@ def main() -> int:
     env_weekend = os.getenv("WEEKEND_URL")
     weekend_forced = bool(env_weekend)
     monday_url, weekend_url, ranges = os.getenv("MONDAY_URL"), env_weekend, {}
+    cat_urls = {"monday": MONDAY_CAT_URL, "weekend": WEEKEND_CAT_URL}
+    cands = {}  # kind -> (url, date_range)
 
     if scheduled:
         # Scheduled runs only poll while a post is still missing, and only inside
         # the windows above. Manual runs and local runs skip this gate entirely.
-        need = hunt_needs(now, prev_state)
-        if not need:
+        need, recheck = hunt_needs(now, prev_state)
+        watch = need | recheck
+        if not watch:
             print(
-                f"[gate] {now:%a %H:%M} Vancouver: nothing to wait for "
+                f"[gate] {now:%a %H:%M} Vancouver (UTC{now:%z}): nothing to wait for "
                 "(outside a window, or this week's post is already captured). "
                 "No request made."
             )
             set_output("deploy", "false")
             return 0
-        print(f"[gate] {now:%a %H:%M} Vancouver: waiting for {', '.join(sorted(need))}")
+        print(
+            f"[gate] {now:%a %H:%M} Vancouver (UTC{now:%z}): waiting for {', '.join(sorted(need)) or '-'}"
+            + (f"; re-checking {', '.join(sorted(recheck))} (holiday week)" if recheck else "")
+        )
         try:
-            d_monday, d_weekend, d_ranges = None, None, {}
-            if "monday" in need:
-                d_monday, d_ranges["monday"] = latest_from_category(
-                    fetch(scraper, MONDAY_CAT_URL, retries=2)
-                )
-            if "weekend" in need:
-                d_weekend, d_ranges["weekend"] = latest_from_category(
-                    fetch(scraper, WEEKEND_CAT_URL, retries=2)
+            for kind in sorted(need):
+                cands[kind] = latest_from_category(
+                    fetch(scraper, cat_urls[kind], retries=2), kind
                 )
         except RuntimeError as exc:
             print(f"::warning::CocoWest archive check failed ({exc}); will try again next run")
+            maybe_alert_missing(now, need, cands, reason=str(exc))
             set_output("deploy", "false")
             return 0
-        ready = posts_ready(need, d_monday, d_weekend, d_ranges, prev_state, today)
+        ready = posts_ready(need, recheck, cands, prev_state, today)
+        if watch - ready:
+            # Nothing fresh under the usual tag. CocoWest files holiday posts under other tags, so
+            # classify the all-posts archive by title + dates instead.
+            try:
+                found = discover_by_title(scraper, watch - ready)
+            except RuntimeError as exc:
+                print(f"[gate] all-posts archive check failed ({exc})")
+                found = {}
+            for kind, cand in found.items():
+                better = best_candidate(cands.get(kind), cand)
+                if better != cands.get(kind):
+                    print(f"[gate] {kind}: found outside its usual tag page -> {better[0]}")
+                    cands[kind] = better
+            ready = posts_ready(need, recheck, cands, prev_state, today)
         if not ready:
             print("[gate] not posted yet; leaving the site alone.")
+            maybe_alert_missing(now, need, cands)
             set_output("deploy", "false")
             return 0
         print(f"[gate] new post detected: {', '.join(sorted(ready))}")
-        if d_monday and not monday_url:
-            monday_url, ranges["monday"] = d_monday, d_ranges.get("monday")
-        if d_weekend and not weekend_url:
-            weekend_url, ranges["weekend"] = d_weekend, d_ranges.get("weekend")
 
-    if not monday_url:
-        monday_url, ranges["monday"] = latest_from_category(fetch(scraper, MONDAY_CAT_URL))
-    if not weekend_url:
-        weekend_url, ranges["weekend"] = latest_from_category(fetch(scraper, WEEKEND_CAT_URL))
+    for kind, cat_url in cat_urls.items():
+        if kind not in cands and not (monday_url if kind == "monday" else weekend_url):
+            cands[kind] = latest_from_category(fetch(scraper, cat_url), kind)
+    if not scheduled:
+        # Manual / local run: cross-check the all-posts archive so a mis-tagged post can't hide.
+        open_kinds = {k for k in cands if not (monday_url if k == "monday" else weekend_url)}
+        if open_kinds:
+            try:
+                found = discover_by_title(scraper, open_kinds)
+            except RuntimeError as exc:
+                print(f"[discover] all-posts archive check failed ({exc})", file=sys.stderr)
+                found = {}
+            for kind, cand in found.items():
+                better = best_candidate(cands.get(kind), cand)
+                if better != cands.get(kind):
+                    print(f"[discover] {kind}: using {better[0]} (not the newest on its tag page)")
+                    cands[kind] = better
+    if "monday" in cands and not monday_url:
+        monday_url, ranges["monday"] = cands["monday"]
+    if "weekend" in cands and not weekend_url:
+        weekend_url, ranges["weekend"] = cands["weekend"]
 
     if not monday_url:
         print("ERROR: could not find Monday/Sales post.", file=sys.stderr)
         return 1
 
-    print(f"Base Flyer/Sales Post: {monday_url}")
+    print(f"Base Flyer/Sales Post: {monday_url} {ranges.get('monday') or ''}")
     monday_html = fetch(scraper, monday_url)
     monday_soup = BeautifulSoup(monday_html, "html.parser")
     monday_range = reconcile_range(
@@ -2779,7 +3228,7 @@ def main() -> int:
     exclusive_urls = set()
 
     if is_weekend_mode:
-        print(f"Weekend Update: {weekend_url}")
+        print(f"Weekend Update: {weekend_url} {weekend_range or ''}")
         time.sleep(random.uniform(1, 3))
         weekend_html = fetch(scraper, weekend_url)
         weekend_soup = BeautifulSoup(weekend_html, "html.parser")
@@ -2817,6 +3266,14 @@ def main() -> int:
     history = build_history(prev_state, mode, target_url, ids)
     price_db = update_price_db(prev_state, target_items, valid_range)
 
+    prog_now = state_progress(prev_state)
+    wk_end = weekend_range if is_weekend_mode else prog_now["weekend"][0]
+    post_status = {
+        "monday": monday_range[1].isoformat() if monday_range else None,
+        "weekend": wk_end[1].isoformat() if wk_end else None,
+        "stale": bool(stale),
+    }
+
     html_content = render_html(
         target_items,
         monday_url,
@@ -2828,6 +3285,7 @@ def main() -> int:
         valid_range,
         stale,
         price_db,
+        post_status,
     )
 
     (OUTPUT_DIR / "index.html").write_text(html_content, encoding="utf-8")
@@ -2859,6 +3317,9 @@ def main() -> int:
         json.dumps(
             {
                 "weekend_url": weekend_url if is_weekend_mode else None,
+                "weekend_post_url": weekend_url
+                if is_weekend_mode
+                else prev_state.get("weekend_post_url"),
                 "flyer_url": monday_url,
                 "mode": mode,
                 "valid": rng_json(valid_range),
