@@ -1651,6 +1651,10 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .mini-btn { border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:6px; padding:1px 6px;
               font-size:.7rem; font-weight:700; cursor:pointer; line-height:1.35; }
   .mini-btn.active { background:#0d6efd; color:#fff; border-color:#0d6efd; }
+  .grid.cart-view .card-actions { width:100%; }
+  .grid.cart-view .card-actions .got-btn { order:-1; flex:1 1 100%; min-height:44px; padding:.5rem .8rem; border-radius:10px;
+    font-size:.95rem; font-weight:800; text-align:left; touch-action:manipulation; }
+  .grid.cart-view .card-actions .got-btn:not([hidden]) { display:block; }
   .mini-btn.got-active { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
 
   .foot-right { display:flex; align-items:center; gap:.28rem; flex-wrap:wrap; justify-content:flex-end; margin-left:auto; }
@@ -2034,7 +2038,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
           '<label class="shop-label"><input type="checkbox" class="shop-check" data-ident="' + esc(id) + '"> Cart</label>' +
           '<button type="button" class="mini-btn next-item-btn" data-ident="' + esc(id) + '" title="Save for next week">&#128204; Next</button>' +
           '<button type="button" class="mini-btn qty-btn" data-ident="' + esc(id) + '" hidden>&times;1</button>' +
-          '<button type="button" class="mini-btn got-btn" data-ident="' + esc(id) + '" hidden>&#10003;</button>' +
+          '<button type="button" class="mini-btn got-btn" data-ident="' + esc(id) + '" hidden>&#11036; Got it</button>' +
         '</div>' +
         '<span class="foot-right">' + skuPart + '<span class="end-badge" hidden></span></span>' +
       '</div>';
@@ -2062,8 +2066,11 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       qtyBtn.innerHTML = '&times;' + (entry ? (entry.qty || 1) : 1);
     }
     if (gotBtn) {
+      var isGot = !!(entry && entry.got);
       gotBtn.hidden = !inCart;
-      gotBtn.classList.toggle('got-active', !!(entry && entry.got));
+      gotBtn.classList.toggle('got-active', isGot);
+      gotBtn.setAttribute('aria-pressed', isGot ? 'true' : 'false');
+      gotBtn.innerHTML = (isGot ? '&#9989; Got it' : '&#11036; Got it');
     }
     el.classList.toggle('is-got', !!(inCart && entry && entry.got));
   }
@@ -2478,6 +2485,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     }
 
     grid.classList.toggle('no-img', state.noImg);
+    grid.classList.toggle('cart-view', state.viewMode === 'cart');
     setToggle(imgToggleBtn, state.noImg);
     setToggle(taxToggleBtn, state.bcTax);
 
@@ -2570,6 +2578,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       var displayTotal = state.bcTax ? (cartSubtotal + cartTax) : cartSubtotal;
       var taxNote = state.bcTax ? ' (incl. $' + cartTax.toFixed(2) + ' tax)' : '';
       listSum.textContent = 'Cart: ' + cartCount + (cartCount === 1 ? ' item' : ' items') +
+                            (gotCount ? ' (' + gotCount + ' got)' : '') +
                             ' · $' + displayTotal.toFixed(2) + taxNote +
                             (cartUnpriced ? ' (+' + cartUnpriced + ' unpriced)' : '');
     }
@@ -2593,7 +2602,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   (function importShared() {
     var m = /[#&]list=([0-9a-z._]+)/.exec(location.hash || '');
     if (!m) return;
-    var ids = [], gotIds = {};
+    var ids = [], gotIds = {}, sharedTotal = m[1].split('.').length;
     m[1].split('.').forEach(function (h) {
       var isGot = h.charAt(h.length - 1) === '_';  // old links without the marker still work
       if (isGot) h = h.slice(0, -1);
@@ -2611,6 +2620,11 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     });
     save(STORE_KEY, savedMap);
     state.viewMode = 'cart';
+    var gotN = Object.keys(gotIds).length, skipped = sharedTotal - ids.length;
+    setTimeout(function () {
+      showToast('Added ' + ids.length + ' item' + (ids.length === 1 ? '' : 's') + (gotN ? ' (' + gotN + ' already got)' : '') +
+                (skipped > 0 ? ' \u00B7 ' + skipped + ' not on this page' : ''));
+    }, 0);
   })();
 
   function activeBucketItems() {
@@ -3081,7 +3095,7 @@ def render_html(
       </label>
       <button type="button" class="mini-btn next-item-btn" data-ident="{esc(i.ident, quote=True)}" title="Save for next week">&#128204; Next</button>
       <button type="button" class="mini-btn qty-btn" data-ident="{esc(i.ident, quote=True)}" title="Tap to change quantity" hidden>&times;1</button>
-      <button type="button" class="mini-btn got-btn" data-ident="{esc(i.ident, quote=True)}" title="Mark as in your physical cart" hidden>&#10003;</button>
+      <button type="button" class="mini-btn got-btn" data-ident="{esc(i.ident, quote=True)}" title="Mark as in your physical cart" hidden>&#11036; Got it</button>
     </div>
     {foot_right}
   </div>
