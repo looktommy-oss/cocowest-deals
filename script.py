@@ -851,6 +851,66 @@ def parse_end_date(label: str) -> str:
     return m.group(1)
 
 
+# ---- Display names -----------------------------------------------------------------
+# CocoWest labels are "344527 WEBBER NATURALS UBIQUINOL 100 MG 100 SOFTGELS ($7.00 INSTANT SAVINGS EXPIRES ON
+# 2026-12-06) $27.99". The card shows the price/savings/end date separately, so the name is just the product.
+_SAVINGS_PAREN_RE = re.compile(r"\s*\([^)]*(?:savings?|expires|ends|valid|\$)[^)]*\)", re.I)
+_MONEY_TOKEN_RE = re.compile(r"\s*\$\s?\d[\d,]*(?:\.\d{1,2})?")
+_WORD_RE = re.compile(r"[A-Za-z]+(?:['\u2019][A-Za-z]+)?")
+_NAME_ACRONYMS = {
+    "tv": "TV", "led": "LED", "oled": "OLED", "qled": "QLED", "uhd": "UHD", "hd": "HD", "fhd": "FHD", "usb": "USB",
+    "ssd": "SSD", "gb": "GB", "tb": "TB", "mb": "MB", "pc": "PC", "ai": "AI", "uv": "UV", "ac": "AC", "dc": "DC",
+    "xl": "XL", "xs": "XS", "bbq": "BBQ", "usa": "USA", "uk": "UK", "spf": "SPF", "iu": "IU", "cfu": "CFU",
+    "miniled": "MiniLED", "wifi": "WiFi", "hdmi": "HDMI", "gps": "GPS", "dvd": "DVD", "cd": "CD", "ps5": "PS5",
+    "vr": "VR", "rgb": "RGB", "diy": "DIY", "bpa": "BPA", "gmo": "GMO", "ups": "UPS", "nfl": "NFL", "nhl": "NHL",
+    "dji": "DJI", "msi": "MSI", "amd": "AMD", "bmw": "BMW", "gopro": "GoPro", "ipad": "iPad", "iphone": "iPhone",
+    "airpods": "AirPods", "macbook": "MacBook", "playstation": "PlayStation", "xbox": "Xbox", "dewalt": "DeWalt",
+}
+_NAME_UNITS = {"kg", "g", "mg", "mcg", "ml", "l", "oz", "lb", "lbs", "cm", "mm", "in", "ft", "cuft", "sqft", "qt", "pk", "ct"}
+_NAME_SMALL = {"and", "of", "the", "for", "with", "in", "on", "a", "an", "to", "or", "by", "at"}
+_ORDINALS = {"st", "nd", "rd", "th"}
+
+
+def clean_name(label: str) -> str:
+    text = _SAVINGS_PAREN_RE.sub("", label or "")
+    text = _MONEY_TOKEN_RE.sub("", text)
+    text = ITEM_NO_PREFIX_RE.sub("", text)
+    text = re.sub(r"\s{2,}", " ", text).strip(" -\u2013\u2014")
+    if not text:
+        return (label or "").strip()
+
+    def fix(m):
+        word, start, end = m.group(0), m.start(), m.end()
+        low = word.lower()
+        after_digit = start > 0 and text[start - 1].isdigit()
+        before_digit = end < len(text) and text[end].isdigit()
+        spaced_num = start >= 2 and text[start - 1] == " " and text[start - 2].isdigit()
+        if low in _NAME_ACRONYMS:
+            return _NAME_ACRONYMS[low]
+        if after_digit and low in _ORDINALS:
+            return low  # 3RD -> 3rd
+        if after_digit and low in _NAME_UNITS:
+            return low if low != "l" else "L"  # 34IN -> 34in, 1L -> 1L
+        if after_digit or before_digit:
+            return word.upper()  # model codes: 65M75SR, 4K, 3D, K2
+        if spaced_num and low in _NAME_UNITS:
+            return "L" if low == "l" else low  # 1.36 KG -> 1.36 kg, 2 X 1 L -> 2 x 1 L
+        if low == "x" and re.match(r"\s*\d", text[end:]):
+            return "x"  # 60 IN X 70 IN, 18 X 325 ML
+        if "'" in word or "\u2019" in word:
+            head, sep, tail = re.split(r"(['\u2019])", word, maxsplit=1)
+            tail = tail.lower() if tail.lower() in {"s", "t", "re", "ll", "d", "ve", "m"} else tail.capitalize()
+            return (head.upper() if len(head) <= 2 else head.capitalize()) + sep + tail
+        if low in _NAME_SMALL and start > 0:
+            return low
+        if len(low) <= 2 or (len(low) <= 4 and not re.search(r"[aeiouy]", low)):
+            return word.upper()  # LG, HP, TCL, DJI, SMS
+        return word.capitalize()
+
+    out = _WORD_RE.sub(fix, text)
+    return out[:1].upper() + out[1:]
+
+
 @dataclass
 class Item:
     url: str
@@ -866,6 +926,8 @@ class Item:
     end_date: str = field(init=False, default="")
     ident: str = field(init=False, default="")
     is_flyer: bool = field(init=False, default=False)
+    save_amt: float | None = field(init=False, default=None)
+    name: str = field(init=False, default="")
     cat_src: str = field(init=False, default="rule")
     cat_why: str = field(init=False, default="")
     cat_sure: bool = field(init=False, default=True)
@@ -877,6 +939,11 @@ class Item:
             self.price = float(f"{p[0].replace(',', '')}.{p[1]}")
             self.clearance = p[1] == "97"
         self.disc_pct = compute_discount_pct(self.label, self.price)
+        sv = SAVE_RE.search(self.label) or OFF_RE.search(self.label)
+        if sv and self.price:
+            amt = _money(sv.group(1))
+            self.save_amt = amt if 0 < amt <= self.price * 9 else None
+        self.name = clean_name(self.label)
         self.end_date = parse_end_date(self.label)
         self.ident = (
             f"no:{self.item_no}"
@@ -1335,7 +1402,7 @@ def digest_line(it: Item) -> str:
         bits.append(f"{it.disc_pct}% off")
     if it.price is not None:
         bits.append(f"${it.price:.2f}")
-    name = re.sub(r"\s+", " ", it.label).strip()[:90]
+    name = re.sub(r"\s+", " ", it.name or it.label).strip()[:90]
     return f"- {name}" + (f" ({', '.join(bits)})" if bits else "")
 
 
@@ -1595,7 +1662,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
   :root {
     --bg:#f4f5f7; --fg:#1a1a1a; --card:#ffffff; --muted:#666; --line:#e2e2e2;
     --accent:#1b8a3a; --on-accent:#ffffff; --bar:rgba(255,255,255,.95);
-    --highlight:#e6f4ea; --highlight-border:#34a853; --danger:#dc3545; --warn:#fd7e14;
+    --highlight:#e6f4ea; --highlight-border:#34a853; --danger:#dc3545; --warn:#fd7e14; --maxw:1400px;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg:#121212; --fg:#eeeeee; --card:#1e1e1e; --muted:#9a9a9a; --line:#333;
@@ -1614,7 +1681,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
     border-bottom:1px solid var(--line); padding-top:env(safe-area-inset-top, 0px);
   }
   .bar { padding:.55rem .8rem .35rem; }
-  .bar-row { max-width:1200px; margin:0 auto; display:flex; align-items:center; justify-content:space-between; gap:.45rem; }
+  .bar-row { max-width:var(--maxw); margin:0 auto; display:flex; align-items:center; justify-content:space-between; gap:.45rem; }
   .title { font-size:1.02rem; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .header-btns { display:flex; align-items:center; gap:.35rem; }
   .badge-btn { background:var(--accent); color:var(--on-accent); border:none; border-radius:999px; padding:.32rem .75rem;
@@ -1623,18 +1690,18 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .badge-btn.next-mode { background:#0d6efd; color:#fff; }
   .badge-btn.active { background:var(--danger); color:#fff; }
 
-  .search { max-width:1200px; margin:.45rem auto 0; display:flex; gap:.45rem; }
+  .search { max-width:var(--maxw); margin:.45rem auto 0; display:flex; gap:.45rem; }
   .search input { flex:1; min-width:0; padding:.55rem .75rem; font-size:16px; border:1px solid var(--line); border-radius:10px;
                   background:var(--card); color:var(--fg); }
 
-  .quick-add { max-width:1200px; margin:.35rem auto 0; padding:.35rem .6rem; background:var(--highlight);
+  .quick-add { max-width:var(--maxw); margin:.35rem auto 0; padding:.35rem .6rem; background:var(--highlight);
                border:1px solid var(--highlight-border); border-radius:10px; display:flex; flex-wrap:wrap;
                align-items:center; justify-content:space-between; gap:.4rem; font-size:.8rem; }
   .quick-add-actions { display:flex; gap:.35rem; flex-wrap:wrap; }
 
-  .toolbar-row { max-width:1200px; margin:0 auto; padding:.1rem .8rem .45rem; display:flex; align-items:center; gap:.4rem; }
+  .toolbar-row { max-width:var(--maxw); margin:0 auto; padding:.1rem .8rem .45rem; display:flex; align-items:center; gap:.4rem; }
   .filters-panel { border-top:1px solid var(--line); max-height:42vh; overflow-y:auto; }
-  .toolbar { max-width:1200px; margin:0 auto; padding:.35rem .8rem .5rem; display:flex; flex-wrap:wrap; align-items:center; gap:.32rem; }
+  .toolbar { max-width:var(--maxw); margin:0 auto; padding:.35rem .8rem .5rem; display:flex; flex-wrap:wrap; align-items:center; gap:.32rem; }
   .chip { border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:999px; padding:.24rem .6rem;
           font-size:.78rem; font-weight:600; cursor:pointer; display:inline-flex; align-items:center; gap:.22rem; white-space:nowrap; }
   .chip.active { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
@@ -1648,17 +1715,15 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .seg button { border:none; background:var(--card); color:var(--fg); padding:.25rem .65rem; font-size:.8rem; font-weight:700; cursor:pointer; }
   .seg button.active { background:var(--accent); color:var(--on-accent); }
 
-  .list-bar { max-width:1200px; margin:0 auto; padding:.55rem .8rem .2rem; display:flex; flex-wrap:wrap; align-items:center; gap:.35rem; }
+  .list-bar { max-width:var(--maxw); margin:0 auto; padding:.55rem .8rem .2rem; display:flex; flex-wrap:wrap; align-items:center; gap:.35rem; }
   .list-sum { font-size:.82rem; font-weight:700; margin-right:auto; }
 
   .late-note { background:#fff3bf; color:#5f3b00; border:1px solid #fcc419; border-radius:8px; padding:6px 10px;
     margin:0 0 .45rem; font-size:.82rem; font-weight:600; }
-  .meta { max-width:1200px; margin:.5rem auto .35rem; padding:0 .8rem; color:var(--muted); font-size:.78rem; line-height:1.45; }
+  .meta { max-width:var(--maxw); margin:.5rem auto .35rem; padding:0 .8rem; color:var(--muted); font-size:.78rem; line-height:1.45; }
   .meta a { color:inherit; }
 
-  .grid { max-width:1200px; margin:.5rem auto; padding:0 .8rem; display:grid; gap:.75rem; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); }
-  .grid.c1 { grid-template-columns:minmax(0,1fr); }
-  .grid.c2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .grid { max-width:var(--maxw); margin:.5rem auto; padding:0 .8rem; display:grid; gap:.75rem; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); }
 
   /* Compact No-Image Checklist Mode */
   .grid.no-img { grid-template-columns:minmax(0,1fr) !important; gap:.4rem; }
@@ -1692,7 +1757,30 @@ PAGE_TEMPLATE = r"""<!doctype html>
 
   .card a { display:block; width:100%; }
   .card img { width:100%; aspect-ratio:1/1; object-fit:contain; display:block; background:#fff; }
-  .card figcaption { padding:.6rem .8rem; font-size:.86rem; line-height:1.35; width:100%; overflow-wrap:anywhere; cursor:pointer; flex-grow:1; }
+  .card figcaption { padding:.55rem .8rem .15rem; font-size:.88rem; font-weight:600; line-height:1.3; width:100%; overflow-wrap:anywhere; cursor:pointer; flex-grow:1; }
+  .price-row { display:flex; align-items:baseline; gap:.4rem; flex-wrap:wrap; padding:0 .8rem .1rem; width:100%; }
+  .price { font-size:1.2rem; font-weight:800; letter-spacing:-.01em; }
+  .pct { background:var(--danger); color:#fff; font-size:.7rem; font-weight:800; padding:1px 6px; border-radius:999px; }
+  .was { color:var(--muted); font-size:.76rem; text-decoration:line-through; }
+  .sub-row { display:flex; align-items:center; gap:.3rem; flex-wrap:wrap; padding:0 .8rem .35rem; width:100%; }
+  .grid.no-img .price-row, .grid.no-img .sub-row { padding-left:.8rem; padding-right:.8rem; }
+  .card.flash { outline:3px solid var(--accent); outline-offset:-3px; }
+  .fgroup { display:flex; flex-wrap:wrap; align-items:center; gap:.32rem; width:100%; }
+  .fgroup:not(:has(.chip:not([hidden]))) { display:none; }
+  .flabel { font-size:.66rem; font-weight:800; letter-spacing:.05em; text-transform:uppercase; color:var(--muted); min-width:4.4rem; }
+  .wk { max-width:var(--maxw); margin:.4rem auto 0; padding:0 .8rem; }
+  .wk-head { display:flex; align-items:center; gap:.4rem; flex-wrap:wrap; margin-bottom:.4rem; }
+  .wk-title { border:0; background:none; color:var(--fg); font-weight:800; font-size:.95rem; cursor:pointer; padding:0; margin-right:.2rem; }
+  .wk-tabs { display:flex; gap:.3rem; flex-wrap:wrap; }
+  .wk-rail { display:flex; gap:.5rem; overflow-x:auto; padding-bottom:.45rem; scroll-snap-type:x proximity; -webkit-overflow-scrolling:touch; }
+  .wk-tile { flex:0 0 122px; scroll-snap-align:start; text-align:left; border:1px solid var(--line); background:var(--card); color:var(--fg);
+             border-radius:10px; padding:0; cursor:pointer; overflow:hidden; display:flex; flex-direction:column; font:inherit; }
+  .wk-tile img { width:100%; aspect-ratio:1/1; object-fit:contain; background:#fff; display:block; }
+  .wk-name { font-size:.7rem; line-height:1.25; padding:.3rem .4rem 0; height:2.55em; overflow:hidden; }
+  .wk-p { padding:.15rem .4rem .45rem; font-size:.84rem; }
+  .wk-p b { font-weight:800; }
+  .wk-p i { font-style:normal; color:#fff; background:var(--danger); font-size:.64rem; font-weight:800; border-radius:999px; padding:0 5px; margin-left:.25rem; }
+  .wk-tile.wk-all { justify-content:center; align-items:center; font-weight:800; font-size:.8rem; text-align:center; padding:.6rem; background:var(--highlight); }
   .card-footer { padding:.5rem .8rem .6rem; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.4rem;
                  border-top:1px solid var(--line); font-size:.78rem; width:100%; }
 
@@ -1751,6 +1839,11 @@ PAGE_TEMPLATE = r"""<!doctype html>
 
   @media (max-width:640px) {
     .cols-toggle { display:flex; }
+    .grid.c1 { grid-template-columns:minmax(0,1fr); }
+    .grid.c2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .grid.c2 .price-row, .grid.c2 .sub-row { padding-left:.45rem; padding-right:.45rem; }
+    .grid.c2 .price { font-size:1.02rem; }
+    .grid.c2 .wk-tile { flex-basis:104px; }
     .toolbar { padding:.25rem .6rem .45rem; gap:.24rem; }
     .toolbar-row { padding:.1rem .6rem .4rem; }
     .list-bar { padding:.45rem .6rem .15rem; gap:.28rem; }
@@ -1810,16 +1903,24 @@ PAGE_TEMPLATE = r"""<!doctype html>
     </div>
   </div>
   <div class="toolbar filters-panel" id="filters-panel" hidden>
-    __NEW_BTN__
-    <button class="chip" id="sale-toggle" type="button" aria-pressed="false">&#128293; Sale (__SALE_COUNT__)</button>
-    __ATL_BTN__
-    __DROP_BTN__
-    __UNSURE_BTN__
-    <button class="chip" id="clr-toggle" type="button" aria-pressed="false">&#127991;&#65039; .97 (__CLR_COUNT__)</button>
-    <button class="chip" id="week-cycle" type="button" title="Cycle: All -> Ends this week -> Hide ending this week">&#9200; Ends This Wk (0)</button>
-    <button class="chip" id="exp-toggle" type="button" aria-pressed="false" hidden>&#128584; Hide Expired (0)</button>
-    __REPEAT_BTN__
-    __CAT_BTNS__
+    <div class="fgroup"><span class="flabel">Deals</span>
+      __NEW_BTN__
+      <button class="chip" id="sale-toggle" type="button" aria-pressed="false">&#128293; Sale (__SALE_COUNT__)</button>
+      __ATL_BTN__
+      __DROP_BTN__
+      <button class="chip" id="clr-toggle" type="button" aria-pressed="false">&#127991;&#65039; .97 (__CLR_COUNT__)</button>
+      <button class="chip" id="week-cycle" type="button" title="Cycle: All -> Ends this week -> Hide ending this week">&#9200; Ends This Wk (0)</button>
+    </div>
+    <div class="fgroup"><span class="flabel">Hide</span>
+      <button class="chip" id="exp-toggle" type="button" aria-pressed="false" hidden>&#128584; Hide Expired (0)</button>
+      __REPEAT_BTN__
+    </div>
+    <div class="fgroup"><span class="flabel">Category</span>
+      __CAT_BTNS__
+    </div>
+    <div class="fgroup"><span class="flabel">Review</span>
+      __UNSURE_BTN__
+    </div>
   </div>
 </div>
   <div class="list-bar" id="list-bar" hidden>
@@ -1839,6 +1940,13 @@ PAGE_TEMPLATE = r"""<!doctype html>
   Showing <b id="shown-count">__TOTAL__</b> of <b>__TOTAL__</b> items &middot; updated __STAMP__<br>
   Source: <a href="__SOURCE_URL__">__SOURCE_NAME__</a>
 </div>
+<section class="wk" id="wk" hidden>
+  <div class="wk-head">
+    <button type="button" class="wk-title" id="wk-toggle" aria-expanded="true">&#11088; This week</button>
+    <div class="wk-tabs" id="wk-tabs"></div>
+  </div>
+  <div class="wk-rail" id="wk-rail"></div>
+</section>
 <main class="grid c2" id="grid">
 __CARDS__
 <div class="db-results" id="db-results" hidden></div>
@@ -1922,6 +2030,15 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     });
   }
 
+  // Display tidy-up for names saved before names were cleaned (item no., savings note, trailing price).
+  function tidyName(n) {
+    var raw = String(n === null || n === undefined ? '' : n);
+    var t = raw.replace(/\s*\([^)]*(?:savings?|expires|ends|valid|\$)[^)]*\)/ig, '')
+               .replace(/\s*\$\s?\d[\d,]*(?:\.\d{1,2})?/g, '')
+               .replace(/^\s*\d{5,8}\s+/, '')
+               .replace(/\s{2,}/g, ' ').trim();
+    return t || raw;
+  }
   var q = document.getElementById('q');
   var quickAdd = document.getElementById('quick-add');
   var quickAddLabel = document.getElementById('quick-add-label');
@@ -1957,6 +2074,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   var clearGotBtn = document.getElementById('clear-got');
   var copyBtn = document.getElementById('copy-list');
   var shareBtn = document.getElementById('share-list');
+  var wkEl = document.getElementById('wk'), wkHas = false;
 
   // ---- toast with optional Undo (replaces blocking alert/confirm dialogs)
   var toastEl = document.getElementById('toast');
@@ -2086,15 +2204,16 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       : '';
     var skuPart = item.sku ? '<span class="sku-badge">#' + esc(item.sku) + '</span>' : '';
     
-    // Ensure name and price display nicely in captions and compact rows
-    var displayName = esc(item.name || id);
-    var pTxt = (item.price !== null && item.price !== undefined && displayName.indexOf('$') === -1)
-      ? ' ($' + Number(item.price).toFixed(2) + ')'
+    // Same layout as flyer cards: clean name, then a price row.
+    var displayName = esc(tidyName(item.name || id));
+    var priceRow = (item.price !== null && item.price !== undefined)
+      ? '<div class="price-row"><span class="price">$' + Number(item.price).toFixed(2) + '</span>' +
+        (item.disc ? '<span class="pct">-' + esc(item.disc) + '%</span>' : '') + '</div>'
       : '';
 
     fig.innerHTML =
       tagHtml + imgPart +
-      '<figcaption>' + displayName + pTxt + '</figcaption>' +
+      '<figcaption>' + displayName + '</figcaption>' + priceRow +
       '<div class="card-footer">' +
         '<div class="card-actions">' +
           '<label class="shop-label"><input type="checkbox" class="shop-check" data-ident="' + esc(id) + '"> Cart</label>' +
@@ -2168,6 +2287,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     if (!m) return;
     var b = m.el.querySelector('.cat-badge');
     if (!b) return;
+    b.hidden = !m.isUnsure;
     b.textContent = (CAT_ICON[m.cat] || '') + (m.isUnsure ? '?' : '');
     b.classList.toggle('unsure', !!m.isUnsure);
     b.title = (CAT_LABEL[m.cat] || m.cat) + (m.isUnsure ? ' - a guess (' + m.why + '). Tap to check.' : ' - tap to change');
@@ -2257,6 +2377,8 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       isSale: el.classList.contains('is-sale'),
       isAtl: el.classList.contains('is-atl'),
       isDrop: el.classList.contains('is-drop'),
+      name: name,
+      url: url,
       why: el.getAttribute('data-why') || '',
       isUnsure: el.getAttribute('data-unsure') === '1' && !ovCat,
       isClr: el.classList.contains('is-clr'),
@@ -2507,7 +2629,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
         var imgTag = e.url ? '<img src="' + esc(e.url) + '" alt="" loading="lazy" referrerpolicy="no-referrer">' : '';
         html += '<div class="db-row" data-dbid="' + esc(m.id) + '">' +
                   '<div style="display:flex;align-items:center;gap:.55rem;min-width:0;">' + imgTag +
-                    '<div style="overflow:hidden;text-overflow:ellipsis;"><b>' + esc(e.name || m.id) + '</b><br><span style="color:var(--muted);">' + priceTxt + ' &middot; <span style="text-transform:capitalize;">' + esc(e.cat || 'other') + '</span></span></div>' +
+                    '<div style="overflow:hidden;text-overflow:ellipsis;"><b>' + esc(tidyName(e.name || m.id)) + '</b><br><span style="color:var(--muted);">' + priceTxt + ' &middot; <span style="text-transform:capitalize;">' + esc(e.cat || 'other') + '</span></span></div>' +
                   '</div>' +
                   '<div style="display:flex;gap:.3rem;flex-shrink:0;">' +
                     '<button type="button" class="chip active db-add-cart" data-id="' + esc(m.id) + '">+ Cart</button>' +
@@ -2528,7 +2650,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
           var pVal = lastH ? lastH.price : (e.price !== undefined ? e.price : null);
           addOrUpdateItem(id, {
             status: target, qty: 1, got: false,
-            name: e.name || id, url: e.url || '', sku: e.item_no || '',
+            name: tidyName(e.name || id), url: e.url || '', sku: e.item_no || '',
             cat: e.cat || 'other', price: pVal, disc: null, end: '', custom: false
           });
           btn.textContent = 'Added!';
@@ -2561,6 +2683,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     updateCatCounts();
     var t = q.value.trim().toLowerCase();
     quickAdd.hidden = t.length === 0;
+    if (wkEl) wkEl.hidden = !(wkHas && state.viewMode === 'all' && t.length === 0);
     if (t.length > 0) {
       quickAddLabel.innerHTML = 'Custom item: <b>' + q.value.trim().replace(/</g, '&lt;') + '</b>';
     } else {
@@ -2741,7 +2864,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       var pStr = (d.price !== null && d.price !== undefined) ? (' - $' + (d.price * (d.qty || 1)).toFixed(2)) : '';
       if (d.price !== null && d.price !== undefined) sum += d.price * (d.qty || 1);
       var check = d.got ? '\u2705 ' : '\u2B1C ';
-      lines.push(check + qStr + d.name + pStr);
+      lines.push(check + qStr + tidyName(d.name) + pStr);
     });
     lines.push('Total: $' + sum.toFixed(2));
     lines.push(shareUrl());
@@ -2945,6 +3068,96 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     } else { window.prompt('Copy into category_overrides.json:', text); }
   });
 
+  // ---- "This week" strip: the best of the post at a glance (built from the cards, nothing extra to download)
+  var WK_OPEN_KEY = 'cocowest_wk_open', WK_TAB_KEY = 'cocowest_wk_tab';
+  var WK_TABS = [['deals', '&#128293; Top deals'], ['new', '&#10024; New'], ['drops', '&#9660; Price drops'],
+                 ['soon', '&#9200; Ends this week'], ['clr', '&#127991;&#65039; .97']];
+  var wkData = {}, wkTab = '', wkOpen = !!load(WK_OPEN_KEY, true);
+  function wkBuild(metas) {
+    var live = metas.filter(function (m) { return !m.isCarry && !m.isExp; });
+    function byDisc(a, b) {
+      var da = (a.disc === null || a.disc === undefined) ? -1 : a.disc;
+      var db = (b.disc === null || b.disc === undefined) ? -1 : b.disc;
+      return (db - da) || ((b.price || 0) - (a.price || 0)) || (a.idx - b.idx);
+    }
+    return {
+      deals: live.filter(function (m) { return m.disc !== null && m.disc !== undefined; }).sort(byDisc),
+      'new': live.filter(function (m) { return m.isNew; }).sort(byDisc),
+      drops: live.filter(function (m) { return m.isDrop; }).sort(byDisc),
+      soon: live.filter(function (m) { return m.isWeek; }).sort(function (a, b) {
+        return (a.end < b.end ? -1 : (a.end > b.end ? 1 : 0)) || byDisc(a, b);
+      }),
+      clr: live.filter(function (m) { return m.isClr; }).sort(function (a, b) { return a.idx - b.idx; })
+    };
+  }
+  function wkRender() {
+    var tabsEl = document.getElementById('wk-tabs'), rail = document.getElementById('wk-rail');
+    var toggle = document.getElementById('wk-toggle');
+    var tabsHtml = '';
+    WK_TABS.forEach(function (t) {
+      var n = wkData[t[0]].length;
+      if (!n) return;
+      tabsHtml += '<button type="button" class="chip' + (wkTab === t[0] ? ' active' : '') + '" data-wk="' + t[0] + '">' + t[1] + ' (' + n + ')</button>';
+    });
+    tabsEl.innerHTML = tabsHtml;
+    toggle.setAttribute('aria-expanded', wkOpen ? 'true' : 'false');
+    toggle.innerHTML = '&#11088; This week ' + (wkOpen ? '&#9662;' : '&#9656;');
+    tabsEl.hidden = !wkOpen;
+    rail.hidden = !wkOpen;
+    if (!wkOpen) return;
+    var list = wkData[wkTab] || [];
+    var html = '';
+    list.slice(0, 12).forEach(function (m) {
+      var id = m.el.getAttribute('data-ident');
+      html += '<button type="button" class="wk-tile" data-id="' + esc(id) + '">' +
+        (m.url ? '<img src="' + esc(m.url) + '" alt="" loading="lazy" referrerpolicy="no-referrer">' : '') +
+        '<span class="wk-name">' + esc(m.name) + '</span>' +
+        '<span class="wk-p"><b>' + (m.price !== null && m.price !== undefined ? '$' + m.price.toFixed(2) : '') + '</b>' +
+        (m.disc ? '<i>-' + m.disc + '%</i>' : '') + '</span></button>';
+    });
+    if (list.length > 12) html += '<button type="button" class="wk-tile wk-all" data-all="' + wkTab + '">See all ' + list.length + ' &rarr;</button>';
+    rail.innerHTML = html;
+  }
+  function wkJump(id) {
+    var m = cardMetaMap[id];
+    if (!m) return;
+    q.value = '';
+    state.viewMode = 'all';
+    state.newOnly = state.saleOnly = state.atlOnly = state.clrOnly = state.dropOnly = state.unsureOnly = false;
+    state.weekMode = 0; state.hideRep = false; state.activeCat = '';
+    render();
+    m.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    m.el.classList.add('flash');
+    setTimeout(function () { m.el.classList.remove('flash'); }, 1800);
+  }
+  function wkSeeAll(key) {
+    state.viewMode = 'all';
+    if (key === 'deals') state.saleOnly = true;
+    else if (key === 'new') state.newOnly = true;
+    else if (key === 'drops') state.dropOnly = true;
+    else if (key === 'soon') state.weekMode = 1;
+    else if (key === 'clr') state.clrOnly = true;
+    render();
+    window.scrollTo({ top: Math.max(0, grid.getBoundingClientRect().top + (window.pageYOffset || 0) - 150), behavior: 'smooth' });
+  }
+  if (wkEl) {
+    wkData = wkBuild(Object.keys(cardMetaMap).map(function (k) { return cardMetaMap[k]; }));
+    var firstTab = '';
+    WK_TABS.forEach(function (t) { if (!firstTab && wkData[t[0]].length) firstTab = t[0]; });
+    var savedTab = load(WK_TAB_KEY, '');
+    wkTab = (wkData[savedTab] && wkData[savedTab].length) ? savedTab : firstTab;
+    wkHas = !!firstTab;
+    if (wkHas) wkRender();
+    wkEl.addEventListener('click', function (e) {
+      var t = e.target;
+      while (t && t !== wkEl && !(t.getAttribute && (t.getAttribute('data-wk') || t.getAttribute('data-id') || t.getAttribute('data-all') || t.id === 'wk-toggle'))) t = t.parentNode;
+      if (!t || t === wkEl) return;
+      if (t.id === 'wk-toggle') { wkOpen = !wkOpen; save(WK_OPEN_KEY, wkOpen); wkRender(); return; }
+      if (t.getAttribute('data-wk')) { wkTab = t.getAttribute('data-wk'); save(WK_TAB_KEY, wkTab); wkRender(); return; }
+      if (t.getAttribute('data-all')) { wkSeeAll(t.getAttribute('data-all')); return; }
+      wkJump(t.getAttribute('data-id'));
+    });
+  }
   var savedSort = load(SORT_KEY, 'default');
   if (Array.prototype.some.call(sortSel.options, function (o) { return o.value === savedSort; })) {
     sortSel.value = savedSort;
@@ -3134,7 +3347,7 @@ def render_html(
 
         attrs = (
             f'data-t="{esc((i.label + " " + (i.item_no or "")).lower(), quote=True)}" '
-            f'data-name="{esc(i.label, quote=True)}" '
+            f'data-name="{esc(i.name, quote=True)}" '
             f'data-url="{esc(i.url, quote=True)}" '
             f'data-ident="{esc(i.ident, quote=True)}" '
             f'data-sku="{esc(i.item_no or "")}" '
@@ -3156,7 +3369,6 @@ def render_html(
             attrs += ' data-seen="1"'
 
         new_tag = '<div class="new-tag">&#10024; New</div>' if is_new else ""
-        disc_tag = f'<div class="disc-tag">-{i.disc_pct}%</div>' if i.disc_pct else ""
         atl_tag = '<div class="atl-tag">&#128293; Low</div>' if is_atl else ""
         clr_tag = (
             '<div class="clr-tag">&#127991;&#65039; .97</div>' if i.clearance else ""
@@ -3168,8 +3380,8 @@ def render_html(
             else ""
         )
         right_tags = (
-            f'<div class="tags-right">{disc_tag}{drop_tag}{atl_tag}{clr_tag}</div>'
-            if (i.disc_pct or is_atl or i.clearance or was is not None)
+            f'<div class="tags-right">{drop_tag}{atl_tag}{clr_tag}</div>'
+            if (is_atl or i.clearance or was is not None)
             else ""
         )
         end_badge = '<span class="end-badge" hidden></span>' if i.end_date else ""
@@ -3183,8 +3395,24 @@ def render_html(
             if i.item_no
             else ""
         )
-        cat_badge = '<button type="button" class="cat-badge" title="Category - tap to check or change"></button>'
-        foot_right = f'<span class="foot-right">{cat_badge}{sku_badge}{repeat_tag}{end_badge}</span>'
+        cat_badge = (
+            '<button type="button" class="cat-badge" title="Category - tap to check or change"></button>'
+            if not i.cat_sure
+            else ""
+        )
+        foot_right = f'<span class="foot-right">{end_badge}</span>'
+        price_row = ""
+        if i.price is not None:
+            was_price = (
+                f'<span class="was">was ${i.price + i.save_amt:,.2f}</span>' if i.save_amt else ""
+            )
+            pct_pill = f'<span class="pct">-{i.disc_pct}%</span>' if i.disc_pct else ""
+            price_row = f'<div class="price-row"><span class="price">${i.price:,.2f}</span>{pct_pill}{was_price}</div>'
+        sub_row = (
+            f'<div class="sub-row">{sku_badge}{repeat_tag}{cat_badge}</div>'
+            if (sku_badge or repeat_tag or cat_badge)
+            else ""
+        )
 
         cards.append(
             f'''<figure class="{class_str}" {attrs}>
@@ -3192,7 +3420,8 @@ def render_html(
   <a href="{esc(i.url, quote=True)}" target="_blank" rel="noopener">
     <img src="{esc(i.url, quote=True)}" alt="{esc(i.label, quote=True)}" loading="lazy" referrerpolicy="no-referrer">
   </a>
-  <figcaption title="Click to view SKU price history">{esc(i.label)}</figcaption>
+  <figcaption title="Tap for price history">{esc(i.name)}</figcaption>
+  {price_row}{sub_row}
   <div class="card-footer">
     <div class="card-actions">
       <label class="shop-label">
