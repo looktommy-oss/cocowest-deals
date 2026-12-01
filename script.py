@@ -27,6 +27,8 @@ import cloudscraper
 from bs4 import BeautifulSoup
 
 BASE_URL = "https://www.cocowest.ca/"
+MONDAY_CAT_URL = "https://www.cocowest.ca/category/archives/monday-sales-posts/"
+WEEKEND_CAT_URL = "https://www.cocowest.ca/category/archives/saturday-weekend-update/"
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "public"))
 DEBUG = os.getenv("DEBUG") == "1"
 
@@ -240,11 +242,15 @@ def weekend_over(rng, forced: bool, today, monday_range=None) -> bool:
     return today > rng[1] + timedelta(days=1)
 
 
-def discover_posts(home_html: str):
-    soup = BeautifulSoup(home_html, "html.parser")
+def latest_from_category(cat_html: str):
+    """Return (url, date_range) for the newest post on a CocoWest category archive page."""
+    soup = BeautifulSoup(cat_html, "html.parser")
+    container = soup.select_one("main, #primary, #content") or soup
     texts = {}
     order = []
-    for a in soup.find_all("a", href=True):
+    for a in container.find_all("a", href=True):
+        if in_bad_region(a, container):
+            continue
         href = urljoin(BASE_URL, a["href"]).split("#")[0]
         if not is_post_link(href):
             continue
@@ -257,53 +263,18 @@ def discover_posts(home_html: str):
         elif len(text) > len(texts[href]):
             texts[href] = text
 
-    all_posts = [(h, f"{texts[h]} {urlparse(h).path.replace('-', ' ')}") for h in order]
-    weekend_env = os.getenv("WEEKEND_URL")
-    monday_env = os.getenv("MONDAY_URL")
-
     entries = [
-        {"href": h, "blob": b, "order": n, "range": parse_range(b)}
-        for n, (h, b) in enumerate(all_posts)
+        {
+            "href": h,
+            "range": parse_range(f"{texts[h]} {urlparse(h).path.replace('-', ' ')}"),
+        }
+        for h in order
     ]
-
-    def newest(cands):
-        dated = [c for c in cands if c["range"]]
-        if dated:
-            return max(dated, key=lambda c: (c["range"][1], -c["order"]))
-        return cands[0] if cands else None
-
-    weekend_pick = newest([e for e in entries if WEEKEND_RE.search(e["blob"])])
-    weekend_url = weekend_env or (weekend_pick["href"] if weekend_pick else None)
-    weekend_range = weekend_pick["range"] if weekend_pick else None
-
-    def is_candidate(e):
-        return (
-            e["href"] != weekend_url
-            and not WEEKEND_RE.search(e["blob"])
-            and not IGNORE_RE.search(e["blob"])
-        )
-
-    monday_pick = newest(
-        [
-            e
-            for e in entries
-            if is_candidate(e) and e["range"] and SALES_POST_RE.search(e["blob"])
-        ]
-    )
-    if not monday_pick:
-        monday_pick = next((e for e in entries if is_candidate(e)), None)
-
-    if monday_env:
-        monday_url, monday_range = monday_env, None
-    elif monday_pick:
-        monday_url, monday_range = monday_pick["href"], monday_pick["range"]
-    elif all_posts:
-        monday_url, monday_range = all_posts[0][0], None
-    else:
-        monday_url, monday_range = None, None
-
-    return monday_url, weekend_url, {"monday": monday_range, "weekend": weekend_range}
-
+    if not entries:
+        return None, None
+    top = entries[:3]
+    pick = next((e for e in top if e["range"]), top[0])
+    return pick["href"], pick["range"]
 
 IMG_URL_RE = re.compile(
     r"^(https?:)?//\S+?\.(jpe?g|png|webp|gif|avif)(\?\S*)?$|^/\S+?\.(jpe?g|png|webp|gif|avif)(\?\S*)?$",
