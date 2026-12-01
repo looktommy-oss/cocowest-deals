@@ -1710,7 +1710,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .chip.danger { color:var(--danger); border-color:var(--danger); }
   .sort-select { border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:999px;
                  padding:.24rem .5rem; font-size:.78rem; font-weight:600; }
-  .cols-toggle { display:none; align-items:center; gap:.3rem; margin-left:auto; font-size:.78rem; color:var(--muted); }
+  .cols-toggle, .size-toggle { display:none; align-items:center; gap:.3rem; margin-left:auto; font-size:.78rem; color:var(--muted); }
   .seg { display:inline-flex; border:1px solid var(--line); border-radius:999px; overflow:hidden; }
   .seg button { border:none; background:var(--card); color:var(--fg); padding:.25rem .65rem; font-size:.8rem; font-weight:700; cursor:pointer; }
   .seg button.active { background:var(--accent); color:var(--on-accent); }
@@ -1837,6 +1837,16 @@ PAGE_TEMPLATE = r"""<!doctype html>
              z-index:20; opacity:0; pointer-events:none; transition:opacity .2s; }
   .top-btn.show { opacity:1; pointer-events:auto; }
 
+  @media (min-width:641px) {
+    .size-toggle { display:flex; }
+    .grid.d2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .grid.d3 { grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .grid.d4 { grid-template-columns:repeat(4,minmax(0,1fr)); }
+    .grid.d6 { grid-template-columns:repeat(6,minmax(0,1fr)); }
+  }
+  @media (min-width:641px) and (max-width:1000px) {  /* never let a small window get tiny cards */
+    .grid.d4, .grid.d6 { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  }
   @media (max-width:640px) {
     .cols-toggle { display:flex; }
     .grid.c1 { grid-template-columns:minmax(0,1fr); }
@@ -1894,6 +1904,15 @@ PAGE_TEMPLATE = r"""<!doctype html>
       <option value="endlate">Ending latest</option>
       <option value="cat">Category</option>
     </select>
+    <div class="size-toggle" title="Cards per row">
+      <span>Per row</span>
+      <span class="seg">
+        <button type="button" data-dcols="2" aria-pressed="false">2</button>
+        <button type="button" data-dcols="3" aria-pressed="true">3</button>
+        <button type="button" data-dcols="4" aria-pressed="false">4</button>
+        <button type="button" data-dcols="6" aria-pressed="false">6</button>
+      </span>
+    </div>
     <div class="cols-toggle">
       <span>Cols</span>
       <span class="seg">
@@ -1947,7 +1966,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
   </div>
   <div class="wk-rail" id="wk-rail"></div>
 </section>
-<main class="grid c2" id="grid">
+<main class="grid c2 d3" id="grid">
 __CARDS__
 <div class="db-results" id="db-results" hidden></div>
 <p class="empty" id="no-match" hidden></p>
@@ -3037,6 +3056,26 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     b.addEventListener('click', function () { setCols(Number(b.getAttribute('data-cols'))); });
   });
   setCols(Number(load(COLS_KEY, 2)));
+
+  // Desktop: cards per row (2 / 3 / 4 / 6), remembered. Default 3.
+  var DCOLS_KEY = 'cocowest_dcols';
+  var dColBtns = Array.prototype.slice.call(document.querySelectorAll('button[data-dcols]'));
+  function setDCols(n) {
+    n = Number(n);
+    if ([2, 3, 4, 6].indexOf(n) === -1) n = 3;
+    grid.classList.remove('d2', 'd3', 'd4', 'd6');
+    grid.classList.add('d' + n);
+    dColBtns.forEach(function (b) {
+      var on = Number(b.getAttribute('data-dcols')) === n;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    save(DCOLS_KEY, n);
+  }
+  dColBtns.forEach(function (b) {
+    b.addEventListener('click', function () { setDCols(b.getAttribute('data-dcols')); });
+  });
+  setDCols(load(DCOLS_KEY, 3));
 
   filtersToggle.addEventListener('click', function () {
     filtersPanel.hidden = !filtersPanel.hidden;
