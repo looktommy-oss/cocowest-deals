@@ -4,28 +4,52 @@ on:
   schedule:
     # GitHub cron is UTC only (BC is on UTC-7 year-round).
     # script.py checks Vancouver time and exits instantly (no request to
-    # CocoWest) outside the windows below or once the week's post is captured.
+    # CocoWest) outside its polling windows or once the week's post is captured.
     #
-    # Monday post  : Mon 3pm-11pm, then Tue and Wed 8am-9am and 3pm-11pm, every 30 min
-    # Weekend post : Fri 1pm-11pm, then Sat 8am-9am and 3pm-11pm, every 30 min
-
-    # Evening windows, first part (Mon, Tue, Wed, Sat), UTC 22:00-23:30
-    - cron: '0,30 22,23 * * 1,2,3,6'
-    # Evening windows, after UTC midnight (Tue, Wed, Thu, Sat, Sun), UTC 00:00-06:00
-    - cron: '0,30 0-5 * * 0,2,3,4,6'
-    - cron: '0 6 * * 0,2,3,4,6'
-    # Morning windows (Tue, Wed, Sat), UTC 15:00-17:00
-    - cron: '0,30 15,16 * * 2,3,6'
-    - cron: '0 17 * * 2,3,6'
-    # Friday afternoon/evening start, UTC 20:00-23:30
-    - cron: '0,30 20-23 * * 5'
-
+    # Minutes are :07 / :37 on purpose: GitHub delays or drops runs scheduled
+    # exactly on the hour/half-hour when its queue is busy. script.py allows a
+    # 20 minute grace past each window's end, so the last run of the evening
+    # (06:07 UTC = 11:07 pm) still counts.
+    #
+    # ---- Normal weeks -------------------------------------------------------
+    # Monday post  : Mon 3pm-11pm, then Tue and Wed 8am-9am and 3pm-11pm
+    # Weekend post : Fri 1pm-11pm, then Sat 8am-9am and 3pm-11pm
+    # Evening windows, first part (Mon, Tue, Wed, Sat), UTC 22:00-23:37
+    - cron: '7,37 22,23 * * 1,2,3,6'
+    # Evening windows, after UTC midnight (Tue, Wed, Thu, Sat, Sun), UTC 00:00-06:07
+    - cron: '7,37 0-5 * * 0,2,3,4,6'
+    - cron: '7 6 * * 0,2,3,4,6'
+    # Morning windows (Tue, Wed, Sat), UTC 15:00-17:07
+    - cron: '7,37 15,16 * * 2,3,6'
+    - cron: '7 17 * * 2,3,6'
+    # Friday afternoon/evening start, UTC 20:00-23:37
+    - cron: '7,37 20-23 * * 5'
+    #
+    # ---- Holiday periods: every day, 7am-11pm Vancouver (UTC 14:00-06:37) ----
+    # Cron can't know holidays, so these cover the calendar dates instead.
+    # Dates are UTC and padded by a day, because Vancouver evenings land on the
+    # next UTC date. script.py still decides whether to actually poll.
+    # Black Friday week through Cyber Monday (US Thanksgiving falls Nov 22-28, so Black Friday week starts Nov 19 at the
+    # earliest and Cyber Monday is Dec 2 at the latest; Nov 19 - Dec 5 covers every year):
+    - cron: '7,37 0-6,14-23 19-30 11 *'
+    - cron: '7,37 0-6,14-23 1-5 12 *'
+    # Christmas, Boxing Week, New Year:
+    - cron: '7,37 0-6,14-23 19-31 12 *'
+    - cron: '7,37 0-6,14-23 1-7 1 *'
   workflow_dispatch:
     inputs:
       force_notify:
         description: "Send the email even if this weekend post was already announced"
         type: boolean
         default: false
+      monday_url:
+        description: "Optional: use this Monday/flyer post instead of auto-detecting it"
+        type: string
+        default: ""
+      weekend_url:
+        description: "Optional: use this weekend/holiday post instead of auto-detecting it"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -52,13 +76,23 @@ jobs:
           ref: gh-pages
           path: prev-site
 
+      # Remembers which "post still missing" emails were already sent, so
+      # overlapping/retried runs never email twice. A new key per run is
+      # intentional: caches can't be overwritten, restore-keys loads the newest.
+      - name: Restore alert state
+        uses: actions/cache@v4
+        with:
+          path: .alert_state.json
+          key: cocowest-alerts-${{ github.run_id }}
+          restore-keys: cocowest-alerts-
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
       - name: Install dependencies
-        run: pip install cloudscraper beautifulsoup4
+        run: pip install -q --disable-pip-version-check cloudscraper beautifulsoup4
 
       - name: Run scraper script
         id: scrape
@@ -67,6 +101,13 @@ jobs:
           MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
           FORCE_NOTIFY: ${{ inputs.force_notify && '1' || '0' }}
+          # Manual run only: paste a post URL to bypass auto-detection.
+          MONDAY_URL: ${{ inputs.monday_url }}
+          WEEKEND_URL: ${{ inputs.weekend_url }}
+          # Optional repo variable (Settings > Secrets and variables > Actions > Variables)
+          # for extra busy periods, e.g. 2027-04-02:2027-04-06,2027-05-21:2027-05-25
+          # (these only widen script.py's polling; add matching cron dates above too).
+          EXTRA_SPECIAL_DATES: ${{ vars.EXTRA_SPECIAL_DATES }}
           STATE_FILE: prev-site/state.json
         run: python -u script.py
 
