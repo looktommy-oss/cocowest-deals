@@ -546,6 +546,29 @@ CATEGORY_OVERRIDES += (
     (re.compile(r"\b(omnibook|elitebook|probook|zbook|galaxy\s*book|surface\s*(?:pro|laptop|go)|thinkpad|ideapad|vivobook|zenbook|chromebook|macbook)\b", re.I), "electronics"),
 )
 
+# Added after reviewing real CocoWest labels. These run first, so a generic word ("ring", "calendar",
+# "washer", "shoe") can't outvote the specific product it appears in.
+CATEGORY_OVERRIDES = (
+    (re.compile(r"\b(ring\s+(?:video\s+)?(?:doorbell|alarm|camera|cam|floodlight|spotlight|chime|stick\s*up|indoor|outdoor|security|light)|"
+                r"digital\s+(?:calendar|(?:photo\s*|picture\s*)?frames?|clock|signage)|skylight\s+\d+|smart\s+(?:display|frame))\b", re.I), "electronics"),
+    (re.compile(r"\b(sodastream|(?:sparkling\s*water|soda|drink|beverage)\s*makers?)\b", re.I), "appliances"),
+    (re.compile(r"\b(tile\s+(?:mate|pro|slim|sticker)|air\s*tags?|(?:bluetooth\s+|item\s+|key\s+)?trackers?|extension\s*cords?|power\s*strips?)\b", re.I), "electronics"),
+    (re.compile(r"\b(windshield\s*wash\w*|washer\s*fluid)\b", re.I), "household"),
+    (re.compile(r"\b(hand\s*sanitiz\w+|sanitiz(?:er|ier)s?|foot\s*massagers?|neck\s*massagers?|massagers?|shiatsu|"
+                r"massage\s*(?:pillow|chair|cushion|mat|gun)s?)\b", re.I), "health"),
+    (re.compile(r"\b(shoe\s*(?:racks?|storage|organi[sz]ers?|cabinets?|benche?s?)|string\s*lights?|fairy\s*lights?|christmas\s*lights?)\b", re.I), "home"),
+) + CATEGORY_OVERRIDES
+
+# CocoWest cuts long labels short ("LG 27 IN DRYE"). A last word that is the start of one of these is that word.
+TRUNCATABLE_APPLIANCE_WORDS = ("dryer", "washer", "refrigerator", "dishwasher", "microwave", "freezer", "vacuum", "fryer", "cooktop")
+
+
+def _truncated_appliance(clean: str) -> bool:
+    words = re.findall(r"[a-z]+", clean.lower())
+    last = words[-1] if words else ""
+    return len(last) >= 4 and any(w.startswith(last) and w != last for w in TRUNCATABLE_APPLIANCE_WORDS)
+
+
 # Fallbacks for labels with no keyword hits. CocoWest labels are often cut short
 # ("SAMSUNG 75U8000H 75" - no "TV"), so these key off brands, model codes and pack sizes.
 ITEM_NO_PREFIX_RE = re.compile(r"^\s*\d{5,8}\s+")
@@ -716,15 +739,19 @@ NON_FOOD_CUE_RE = re.compile(
 )
 
 
-def detect_category(label: str) -> str:
+def categorize(label: str):
+    """(category, why, sure). `sure` is False when the answer is a guess between options that the user
+    should glance at: a tie between categories or a fallback rule (brand/unit/truncated label).
+    "other" with no match is not flagged; it is simply "not classified" and shows as Other."""
     if not label:
-        return "other"
+        return "other", "no label", True
     # Strip parenthetical savings notes so words inside "($5 INSTANT SAVINGS...)" don't skew scoring
     clean = PAREN_RE.sub(" ", label)
 
     for rx, cat in CATEGORY_OVERRIDES:
-        if rx.search(clean):
-            return cat
+        m = rx.search(clean)
+        if m:
+            return cat, f"name: {m.group(0).lower()}", True
 
     scores = Counter()
     for cat, pattern in CATEGORY_RULES.items():
@@ -738,24 +765,39 @@ def detect_category(label: str) -> str:
         scores["electronics"] += 2
 
     if scores:
-        return scores.most_common(1)[0][0]
+        ranked = scores.most_common(2)
+        tied = len(ranked) > 1 and ranked[0][1] == ranked[1][1]
+        if tied:
+            top = [c for c, n in scores.items() if n == ranked[0][1]]
+            return ranked[0][0], "tie: " + "/".join(top), False
+        return ranked[0][0], "keywords", True
 
     # Fallbacks, tried in order, only when no keyword matched at all.
+    if _truncated_appliance(clean):
+        return "appliances", "label cut off mid-word", False
+
     if JEWELRY_RE.search(clean):
-        return "clothing"  # jewelry lives with the clothing chip
+        return "clothing", "jewelry word", True  # jewelry lives with the clothing chip
 
     bare = ITEM_NO_PREFIX_RE.sub("", clean)  # drop the leading item number
-    if TV_MODEL_RE.search(bare) or (ELEC_BRAND_RE.search(bare) and re.search(r"\d", bare)):
-        return "electronics"
+    if TV_MODEL_RE.search(bare):
+        return "electronics", "TV model code", True
+    if ELEC_BRAND_RE.search(bare) and re.search(r"\d", bare):
+        return "electronics", "electronics brand + number", False
 
     # Food weight/volume (e.g. "454 G", "12 X 60 ML") with no real non-food cues.
     cues = {c.lower() for c in NON_FOOD_CUE_RE.findall(clean)}
     if PACK_SIZE_RE.search(clean):
         cues -= WEAK_NON_FOOD_CUES  # "VARIETY PACK 28 X 90 G" is food, not a pack of something else
     if FOOD_UNIT_RE.search(clean) and not cues:
-        return "groceries"
+        return "groceries", "weight/volume only", False
 
-    return "other"
+    return "other", "no match", True  # not a guess: Other is its own answer, and its badge already says so
+
+
+def detect_category(label: str) -> str:
+    return categorize(label)[0]
+
 
 def strip_savings(label: str) -> str:
     text = label or ""
@@ -825,6 +867,8 @@ class Item:
     ident: str = field(init=False, default="")
     is_flyer: bool = field(init=False, default=False)
     cat_src: str = field(init=False, default="rule")
+    cat_why: str = field(init=False, default="")
+    cat_sure: bool = field(init=False, default=True)
 
     def __post_init__(self):
         cleaned = strip_savings(self.label)
@@ -975,7 +1019,7 @@ def extract_from(container, page_url: str):
         alt_key = norm_text(alt) if good_alt else ""
         file_key = filename_key(url)
         item_no = find_item_no(alt, url)
-        category = detect_category(label)
+        category, cat_why, cat_sure = categorize(label)
         it = Item(
             url=url,
             label=label,
@@ -985,6 +1029,7 @@ def extract_from(container, page_url: str):
             item_no=item_no,
             category=category,
         )
+        it.cat_why, it.cat_sure = cat_why, cat_sure
         if it.ident in seen:
             continue
         seen.add(it.ident)
@@ -1202,7 +1247,7 @@ def apply_categories(items, price_db: dict, overrides: dict):
     for it in items:
         sku_cat = overrides["skus"].get(it.item_no) if it.item_no else None
         if sku_cat:
-            it.category, it.cat_src = sku_cat, "override"
+            it.category, it.cat_src, it.cat_sure, it.cat_why = sku_cat, "override", True, "your fix"
             n_over += 1
             continue
         if it.category != "other":
@@ -1212,12 +1257,13 @@ def apply_categories(items, price_db: dict, overrides: dict):
             None,
         )
         if word_cat:
-            it.category, it.cat_src = word_cat, "override"
+            it.category, it.cat_src, it.cat_sure, it.cat_why = word_cat, "override", True, "your word rule"
             n_over += 1
             continue
         res = learn_category(it, price_db, votes)
         if res:
             it.category, it.cat_src = res
+            it.cat_sure, it.cat_why = False, "reused from an earlier week" if res[1] == "sku" else "learned from similar names"
             if res[1] == "sku":
                 n_sku += 1
             else:
@@ -1226,6 +1272,11 @@ def apply_categories(items, price_db: dict, overrides: dict):
         f"[categories] overrides={n_over} reused-by-SKU={n_sku} learned-by-words={n_learned} "
         f"still-other={sum(1 for i in items if i.category == 'other')}"
     )
+    unsure = [i for i in items if not i.cat_sure]
+    if unsure:
+        print(f"[categories] {len(unsure)} item(s) worth a glance (page: Filters > Check Categories):")
+        for i in unsure[:30]:
+            print(f"    {i.category:11} <- {i.cat_why:34} {i.label[:70]}")
 
 
 def load_previous_state(scraper):
@@ -1676,6 +1727,12 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .modal-overlay { position:fixed; inset:0; background:rgba(0,0,0,.6); backdrop-filter:blur(4px); z-index:100; display:flex; align-items:center; justify-content:center; padding:1rem; }
   .modal { background:var(--card); color:var(--fg); border-radius:14px; max-width:450px; width:100%; max-height:85vh; overflow-y:auto; padding:1.2rem; box-shadow:0 8px 24px rgba(0,0,0,.3); position:relative; }
   .modal-close { position:absolute; top:12px; right:12px; border:none; background:none; font-size:1.4rem; cursor:pointer; color:var(--muted); }
+  .cat-badge { border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:999px; padding:0 6px;
+    font-size:.78rem; line-height:1.5; cursor:pointer; }
+  .cat-badge.unsure { border-style:dashed; border-color:#f08c00; background:#fff3bf; color:#5f3b00; font-weight:800; }
+  .cat-ok { border:1px solid var(--line); background:var(--accent); color:var(--on-accent); border-radius:8px; padding:.3rem .6rem;
+    font-size:.8rem; font-weight:700; cursor:pointer; white-space:nowrap; }
+  .cat-why { font-size:.74rem; color:var(--muted); margin:-.2rem 0 .45rem; }
   .cat-row { display:flex; align-items:center; gap:.5rem; font-size:.85rem; font-weight:600; margin:.2rem 0 .4rem; }
   .cat-row select { flex:1; min-width:0; border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:8px; padding:.3rem .45rem; font-size:.85rem; }
   .hist-list { list-style:none; padding:0; margin:.8rem 0 0; }
@@ -1757,6 +1814,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
     <button class="chip" id="sale-toggle" type="button" aria-pressed="false">&#128293; Sale (__SALE_COUNT__)</button>
     __ATL_BTN__
     __DROP_BTN__
+    __UNSURE_BTN__
     <button class="chip" id="clr-toggle" type="button" aria-pressed="false">&#127991;&#65039; .97 (__CLR_COUNT__)</button>
     <button class="chip" id="week-cycle" type="button" title="Cycle: All -> Ends this week -> Hide ending this week">&#9200; Ends This Wk (0)</button>
     <button class="chip" id="exp-toggle" type="button" aria-pressed="false" hidden>&#128584; Hide Expired (0)</button>
@@ -1879,6 +1937,8 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   var saleBtn = document.getElementById('sale-toggle');
   var atlBtn = document.getElementById('atl-toggle');
   var dropBtn = document.getElementById('drop-toggle');
+  var unsureBtn = document.getElementById('unsure-toggle');
+  var unsureCount = document.getElementById('unsure-count');
   var clrBtn = document.getElementById('clr-toggle');
   var weekCycleBtn = document.getElementById('week-cycle');
   var expBtn = document.getElementById('exp-toggle');
@@ -1941,6 +2001,8 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   var OV_KEY = 'cocowest_cat_overrides';
   var CATS = [['groceries', 'Groceries'], ['household', 'Household'], ['health', 'Health'], ['home', 'Home'],
               ['appliances', 'Appliances'], ['electronics', 'Electronics'], ['clothing', 'Clothing'], ['other', 'Other']];
+  var CAT_ICON = __CAT_ICON_JSON__;
+  var SERVER_OV = __SERVER_OV_JSON__;
   var CAT_LABEL = {};
   CATS.forEach(function (c) { CAT_LABEL[c[0]] = c[1]; });
   var overrides = load(OV_KEY, {});
@@ -1991,7 +2053,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
 
   var state = {
     viewMode: 'all', // 'all' | 'cart' | 'next'
-    newOnly: false, saleOnly: false, atlOnly: false, clrOnly: false, dropOnly: false,
+    newOnly: false, saleOnly: false, atlOnly: false, clrOnly: false, dropOnly: false, unsureOnly: false,
     weekMode: 0, // 0 = off, 1 = only ending this week, 2 = hide ending this week
     hideExp: !!load(HIDE_EXP_KEY, false), hideRep: false,
     noImg: !!load(NO_IMG_KEY, false), bcTax: !!load(TAX_KEY, false),
@@ -2092,11 +2154,24 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     save(OV_KEY, overrides);
     var cat = val || m.autoCat;
     m.cat = cat;
+    m.isUnsure = !val && m.el.getAttribute('data-unsure') === '1';
     m.el.setAttribute('data-cat', cat);
+    paintCatBadge(id);
+    renderCatRow(id);
+    if (!window.__ovHint) { window.__ovHint = true; showToast('Saved on this device. "Export category fixes" at the bottom makes it permanent.'); }
     if (savedMap[id]) { savedMap[id].cat = cat; save(STORE_KEY, savedMap); }
     render();
   }
 
+  function paintCatBadge(id) {
+    var m = cardMetaMap[id];
+    if (!m) return;
+    var b = m.el.querySelector('.cat-badge');
+    if (!b) return;
+    b.textContent = (CAT_ICON[m.cat] || '') + (m.isUnsure ? '?' : '');
+    b.classList.toggle('unsure', !!m.isUnsure);
+    b.title = (CAT_LABEL[m.cat] || m.cat) + (m.isUnsure ? ' - a guess (' + m.why + '). Tap to check.' : ' - tap to change');
+  }
   function renderCatRow(id) {
     var m = cardMetaMap[id];
     if (!m) { modalCatRow.innerHTML = ''; return; }
@@ -2106,9 +2181,12 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     CATS.forEach(function (c) {
       html += '<option value="' + c[0] + '"' + (cur === c[0] ? ' selected' : '') + '>' + c[1] + '</option>';
     });
-    html += '</select></label>';
+    html += '</select>' + (m.isUnsure ? '<button type="button" class="cat-ok" id="modal-cat-ok">&#10003; Right</button>' : '') + '</label>';
+    if (m.why) html += '<div class="cat-why">Chosen by: ' + esc(m.why) + '</div>';
     modalCatRow.innerHTML = html;
     document.getElementById('modal-cat').addEventListener('change', function (e) { setCategory(id, e.target.value); });
+    var okBtn = document.getElementById('modal-cat-ok');
+    if (okBtn) okBtn.addEventListener('click', function () { setCategory(id, m.cat); });
   }
 
   function showHistoryModal(ident, name, sku) {
@@ -2179,6 +2257,8 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       isSale: el.classList.contains('is-sale'),
       isAtl: el.classList.contains('is-atl'),
       isDrop: el.classList.contains('is-drop'),
+      why: el.getAttribute('data-why') || '',
+      isUnsure: el.getAttribute('data-unsure') === '1' && !ovCat,
       isClr: el.classList.contains('is-clr'),
       isExp: el.classList.contains('is-expired'),
       isWeek: el.getAttribute('data-week') === '1',
@@ -2194,6 +2274,9 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
 
     var figCap = el.querySelector('figcaption');
     var skuBadge = el.querySelector('.sku-badge');
+    var catBadge = el.querySelector('.cat-badge');
+    if (catBadge) catBadge.addEventListener('click', function () { showHistoryModal(id, name, sku); });
+    paintCatBadge(id);
     if (figCap) figCap.addEventListener('click', function () { showHistoryModal(id, name, sku); });
     if (skuBadge) skuBadge.addEventListener('click', function () { showHistoryModal(id, name, sku); });
 
@@ -2531,6 +2614,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
                (!state.saleOnly || m.isSale) &&
                (!state.atlOnly || m.isAtl) &&
                (!state.dropOnly || m.isDrop) &&
+               (!state.unsureOnly || m.isUnsure) &&
                (!state.clrOnly || m.isClr) &&
                (state.weekMode !== 1 || m.isWeek) &&
                (state.weekMode !== 2 || !m.isWeek) &&
@@ -2551,12 +2635,18 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     setToggle(saleBtn, state.saleOnly);
     setToggle(atlBtn, state.atlOnly);
     setToggle(dropBtn, state.dropOnly);
+    setToggle(unsureBtn, state.unsureOnly);
+    if (unsureCount) {
+      var un = 0;
+      Object.keys(cardMetaMap).forEach(function (k) { if (cardMetaMap[k].isUnsure && !cardMetaMap[k].isCarry) un++; });
+      unsureCount.textContent = un;
+    }
     setToggle(clrBtn, state.clrOnly);
     updateWeekBtnLabel();
     setToggle(expBtn, state.hideExp);
     setToggle(repBtn, state.hideRep);
 
-    var activeFilters = (state.newOnly ? 1 : 0) + (state.saleOnly ? 1 : 0) + (state.atlOnly ? 1 : 0) + (state.dropOnly ? 1 : 0) +
+    var activeFilters = (state.newOnly ? 1 : 0) + (state.saleOnly ? 1 : 0) + (state.atlOnly ? 1 : 0) + (state.dropOnly ? 1 : 0) + (state.unsureOnly ? 1 : 0) +
       (state.clrOnly ? 1 : 0) + (state.weekMode ? 1 : 0) + (state.hideExp ? 1 : 0) +
       (state.hideRep ? 1 : 0) + (state.activeCat ? 1 : 0);
     filtersCount.textContent = activeFilters ? ' (' + activeFilters + ')' : '';
@@ -2699,6 +2789,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   if (newBtn) newBtn.addEventListener('click', function () { state.newOnly = !state.newOnly; render(); });
   if (atlBtn) atlBtn.addEventListener('click', function () { state.atlOnly = !state.atlOnly; render(); });
   if (dropBtn) dropBtn.addEventListener('click', function () { state.dropOnly = !state.dropOnly; render(); });
+  if (unsureBtn) unsureBtn.addEventListener('click', function () { state.unsureOnly = !state.unsureOnly; render(); });
   if (repBtn) repBtn.addEventListener('click', function () { state.hideRep = !state.hideRep; render(); });
   saleBtn.addEventListener('click', function () { state.saleOnly = !state.saleOnly; render(); });
   clrBtn.addEventListener('click', function () { state.clrOnly = !state.clrOnly; render(); });
@@ -2777,6 +2868,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     state.saleOnly = false;
     state.atlOnly = false;
     state.dropOnly = false;
+    state.unsureOnly = false;
     state.clrOnly = false;
     state.weekMode = 0;
     state.hideExp = false;
@@ -2840,13 +2932,15 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
 
   var catExport = document.getElementById('cat-export');
   catExport.addEventListener('click', function () {
-    var skus = {};
-    Object.keys(overrides).forEach(function (k) { if (k.indexOf('sku:') === 0) skus[k.slice(4)] = overrides[k]; });
-    var text = JSON.stringify({ skus: skus, words: {} }, null, 2);
+    var skus = {}, words = {}, local = 0;
+    Object.keys(SERVER_OV.skus || {}).forEach(function (k) { skus[k] = SERVER_OV.skus[k]; });
+    Object.keys(SERVER_OV.words || {}).forEach(function (k) { words[k] = SERVER_OV.words[k]; });
+    Object.keys(overrides).forEach(function (k) { if (k.indexOf('sku:') === 0) { skus[k.slice(4)] = overrides[k]; local++; } });
+    var text = JSON.stringify({ skus: skus, words: words }, null, 2);
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(function () {
-        catExport.textContent = 'Copied ' + Object.keys(skus).length + ' fixes!';
-        setTimeout(function () { catExport.textContent = 'Export category fixes'; }, 2000);
+        catExport.textContent = 'Copied ' + Object.keys(skus).length + ' fixes (' + local + ' new) - paste over category_overrides.json';
+        setTimeout(function () { catExport.textContent = 'Export category fixes'; }, 4000);
       });
     } else { window.prompt('Copy into category_overrides.json:', text); }
   });
@@ -2942,6 +3036,7 @@ def render_html(
     stale=False,
     price_db=None,
     post_status=None,
+    server_overrides=None,
 ) -> str:
     stamp = datetime.now(ZoneInfo("America/Vancouver")).strftime("%b %d, %I:%M %p")
     esc = html.escape
@@ -2989,6 +3084,12 @@ def render_html(
         source_url = monday_url
         source_name = "Monday Sales Post"
 
+    unsure_n = sum(1 for i in items if not i.cat_sure)
+    unsure_btn_html = (
+        f'<button class="chip" id="unsure-toggle" type="button" aria-pressed="false" title="Items whose category is a guess - check them once and they stay fixed">&#10067; Check Categories (<span id="unsure-count">{unsure_n}</span>)</button>'
+        if unsure_n
+        else ""
+    )
     drop_btn_html = (
         f'<button class="chip" id="drop-toggle" type="button" aria-pressed="false" title="Cheaper than the last price we logged">&#9660; Price Drops ({len(drop_from)})</button>'
         if drop_from
@@ -3038,8 +3139,11 @@ def render_html(
             f'data-ident="{esc(i.ident, quote=True)}" '
             f'data-sku="{esc(i.item_no or "")}" '
             f'data-cat="{esc(i.category, quote=True)}" '
+            f'data-why="{esc(i.cat_why, quote=True)}" '
             f'data-idx="{n}"'
         )
+        if not i.cat_sure:
+            attrs += ' data-unsure="1"'
         if i.is_flyer:
             attrs += ' data-flyer="1"'
         if i.end_date:
@@ -3079,7 +3183,8 @@ def render_html(
             if i.item_no
             else ""
         )
-        foot_right = f'<span class="foot-right">{sku_badge}{repeat_tag}{end_badge}</span>'
+        cat_badge = '<button type="button" class="cat-badge" title="Category - tap to check or change"></button>'
+        foot_right = f'<span class="foot-right">{cat_badge}{sku_badge}{repeat_tag}{end_badge}</span>'
 
         cards.append(
             f'''<figure class="{class_str}" {attrs}>
@@ -3112,6 +3217,9 @@ def render_html(
         .replace("__NEW_BTN__", new_btn_html)
         .replace("__ATL_BTN__", atl_btn_html)
         .replace("__DROP_BTN__", drop_btn_html)
+        .replace("__UNSURE_BTN__", unsure_btn_html)
+        .replace("__CAT_ICON_JSON__", json.dumps({k: html.unescape(ic) for k, ic, _t in CAT_ICONS}))
+        .replace("__SERVER_OV_JSON__", json.dumps(server_overrides or {"skus": {}, "words": {}}).replace("</", "<\\/"))
         .replace("__REPEAT_BTN__", repeat_btn_html)
         .replace("__CAT_BTNS__", cat_btns_html)
         .replace("__LOCATION__", esc(store_location or "Metro Vancouver Area"))
@@ -3300,6 +3408,7 @@ def main() -> int:
         stale,
         price_db,
         post_status,
+        load_category_overrides(),
     )
 
     (OUTPUT_DIR / "index.html").write_text(html_content, encoding="utf-8")
