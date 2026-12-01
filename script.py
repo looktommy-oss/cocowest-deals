@@ -939,10 +939,15 @@ class Item:
             self.price = float(f"{p[0].replace(',', '')}.{p[1]}")
             self.clearance = p[1] == "97"
         self.disc_pct = compute_discount_pct(self.label, self.price)
-        sv = SAVE_RE.search(self.label) or OFF_RE.search(self.label)
-        if sv and self.price:
-            amt = _money(sv.group(1))
-            self.save_amt = amt if 0 < amt <= self.price * 9 else None
+        if self.price:
+            rg = REG_RE.search(self.label)
+            if rg and _money(rg.group(1)) > self.price:
+                self.save_amt = round(_money(rg.group(1)) - self.price, 2)
+            else:
+                sv = SAVE_RE.search(self.label) or OFF_RE.search(self.label)
+                if sv:
+                    amt = _money(sv.group(1))
+                    self.save_amt = amt if 0 < amt <= self.price * 9 else None
         self.name = clean_name(self.label)
         self.end_date = parse_end_date(self.label)
         self.ident = (
@@ -1764,6 +1769,17 @@ PAGE_TEMPLATE = r"""<!doctype html>
   .was { color:var(--muted); font-size:.76rem; text-decoration:line-through; }
   .sub-row { display:flex; align-items:center; gap:.3rem; flex-wrap:wrap; padding:0 .8rem .35rem; width:100%; }
   .grid.no-img .price-row, .grid.no-img .sub-row { padding-left:.8rem; padding-right:.8rem; }
+  .cart-grp { grid-column:1/-1; display:flex; align-items:baseline; flex-wrap:wrap; gap:.15rem .55rem; margin:.45rem 0 0; padding:.35rem .15rem .25rem;
+              border-bottom:2px solid var(--line); font-weight:800; font-size:.95rem; }
+  .cart-grp[hidden] { display:none; }
+  .cart-grp small { font-weight:600; color:var(--muted); font-size:.78rem; }
+  .cart-grp.done { opacity:.6; }
+  .card.shop-late { outline:2px solid var(--danger); outline-offset:-2px; }
+  .card.shop-late::before { content:"\26A0\FE0F  Sale ends before you shop \2013  price may be higher"; display:block; width:100%; box-sizing:border-box;
+              background:var(--danger); color:#fff; font-size:.72rem; font-weight:700; padding:.22rem .6rem; }
+  .shop-on { display:flex; align-items:center; gap:.3rem; font-size:.78rem; font-weight:600; color:var(--muted); }
+  .shop-on[hidden], .cart-warn[hidden] { display:none; }
+  .cart-warn { flex-basis:100%; font-size:.78rem; font-weight:700; color:var(--danger); }
   .card.flash { outline:3px solid var(--accent); outline-offset:-3px; }
   .fgroup { display:flex; flex-wrap:wrap; align-items:center; gap:.32rem; width:100%; }
   .fgroup:not(:has(.chip:not([hidden]))) { display:none; }
@@ -1839,6 +1855,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
 
   @media (min-width:641px) {
     .size-toggle { display:flex; }
+    .grid.d1 { grid-template-columns:minmax(0,1fr); max-width:760px; }  /* one wide column, still a sensible width */
     .grid.d2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
     .grid.d3 { grid-template-columns:repeat(3,minmax(0,1fr)); }
     .grid.d4 { grid-template-columns:repeat(4,minmax(0,1fr)); }
@@ -1907,6 +1924,7 @@ PAGE_TEMPLATE = r"""<!doctype html>
     <div class="size-toggle" title="Cards per row">
       <span>Per row</span>
       <span class="seg">
+        <button type="button" data-dcols="1" aria-pressed="false">1</button>
         <button type="button" data-dcols="2" aria-pressed="false">2</button>
         <button type="button" data-dcols="3" aria-pressed="true">3</button>
         <button type="button" data-dcols="4" aria-pressed="false">4</button>
@@ -1944,13 +1962,16 @@ PAGE_TEMPLATE = r"""<!doctype html>
 </div>
   <div class="list-bar" id="list-bar" hidden>
     <span class="list-sum" id="list-sum"></span>
+    <label class="shop-on" id="shop-on-wrap" hidden>Shopping <select id="shop-on" class="sort-select" aria-label="Day you will shop"></select></label>
     <button class="chip" id="img-toggle" type="button" title="Toggle compact text checklist mode">&#128444;&#65039; Compact Rows</button>
+    <button class="chip" id="group-toggle" type="button" aria-pressed="true" title="Group the cart by store section" hidden>&#128450;&#65039; Group</button>
     <button class="chip" id="tax-toggle" type="button" title="Rough BC GST/PST estimate (basic groceries 0%)">+ BC Tax</button>
     <button class="chip" id="promote-next" type="button" hidden>&#128722; Move All to Cart</button>
     <button class="chip" id="clear-got" type="button" hidden>&#10003; Clear Got-It</button>
     <button class="chip" id="copy-list" type="button">&#128203; Copy</button>
     <button class="chip" id="share-list" type="button">&#128279; Share</button>
     <button class="chip danger" id="clear-list" type="button">Clear</button>
+    <div class="cart-warn" id="cart-warn" role="status" hidden></div>
   </div>
 <div class="meta">
   <div class="late-note" id="late-note" hidden></div>
@@ -1991,6 +2012,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   var LEGACY_LIST_KEY = 'cocowest_shopping_list';
   var COLS_KEY = 'cocowest_cols';
   var SORT_KEY = 'cocowest_sort';
+  var GROUP_KEY = 'cocowest_group_cart';
   var HIDE_EXP_KEY = 'cocowest_hide_expired';
   var NO_IMG_KEY = 'cocowest_no_img';
   var TAX_KEY = 'cocowest_bc_tax';
@@ -2089,6 +2111,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   var listSum = document.getElementById('list-sum');
   var imgToggleBtn = document.getElementById('img-toggle');
   var taxToggleBtn = document.getElementById('tax-toggle');
+  var groupBtn = document.getElementById('group-toggle');
   var promoteNextBtn = document.getElementById('promote-next');
   var clearGotBtn = document.getElementById('clear-got');
   var copyBtn = document.getElementById('copy-list');
@@ -2183,6 +2206,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       cat: el.getAttribute('data-cat') || 'other',
       price: num(el, 'data-price'),
       disc: num(el, 'data-disc'),
+      save: num(el, 'data-save'),
       end: el.getAttribute('data-end') || '',
       custom: el.getAttribute('data-custom') === '1'
     };
@@ -2193,7 +2217,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     newOnly: false, saleOnly: false, atlOnly: false, clrOnly: false, dropOnly: false, unsureOnly: false,
     weekMode: 0, // 0 = off, 1 = only ending this week, 2 = hide ending this week
     hideExp: !!load(HIDE_EXP_KEY, false), hideRep: false,
-    noImg: !!load(NO_IMG_KEY, false), bcTax: !!load(TAX_KEY, false),
+    noImg: !!load(NO_IMG_KEY, false), bcTax: !!load(TAX_KEY, false), groupCart: load(GROUP_KEY, true) !== false,
     activeCat: '', sort: 'default'
   };
 
@@ -2213,6 +2237,7 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     if (item.custom) fig.setAttribute('data-custom', '1');
     if (item.price !== null && item.price !== undefined) fig.setAttribute('data-price', Number(item.price).toFixed(2));
     if (item.disc) fig.setAttribute('data-disc', String(item.disc));
+    if (item.save) fig.setAttribute('data-save', Number(item.save).toFixed(2));
     if (item.end) fig.setAttribute('data-end', item.end);
 
     var tagHtml = item.custom
@@ -2698,6 +2723,90 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     if (state.activeCat && !counts[state.activeCat]) state.activeCat = '';
   }
 
+  // ---- Cart: shopping day, late-sale warnings, savings, category groups
+  var shopOff = 0;  // 0 = today, 1 = tomorrow ... (session only)
+  function shopDay() { return new Date(today.getFullYear(), today.getMonth(), today.getDate() + shopOff); }
+  function parseDay(s) {
+    var p = String(s || '').split('-');
+    if (p.length !== 3) return null;
+    var d = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+    return isNaN(d.getTime()) ? null : d;
+  }
+  function endsBefore(endStr, day) {
+    var e = parseDay(endStr);
+    return !!(e && e < day);  // a sale is still good ON its end date
+  }
+  function itemSave(it) {
+    if (it.save > 0) return it.save;
+    if (it.price > 0 && it.disc > 0 && it.disc < 100) return it.price * it.disc / (100 - it.disc);  // older saved items
+    return 0;
+  }
+  function dayLabel(off) {
+    if (off === 0) return 'Today';
+    if (off === 1) return 'Tomorrow';
+    var d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + off);
+    return DAYS[d.getDay()] + ' ' + MONTHS[d.getMonth()] + ' ' + d.getDate();
+  }
+  function cartExtras(map, day) {
+    var out = { saving: 0, lateIds: {}, lateCount: 0 };
+    Object.keys(map).forEach(function (id) {
+      var it = map[id];
+      if (it.status !== 'cart') return;
+      if (it.end && endsBefore(it.end, day)) { out.lateIds[id] = true; out.lateCount++; return; }
+      out.saving += itemSave(it) * (it.qty || 1);
+    });
+    return out;
+  }
+  var grpEls = {};
+  function grpIndex(cat) {
+    for (var i = 0; i < CATS.length; i++) if (CATS[i][0] === cat) return i;
+    return CATS.length;
+  }
+  function paintCart(lateIds) {
+    var inCart = state.viewMode === 'cart';
+    var grouping = inCart && state.groupCart;
+    var groups = {};
+    Object.keys(cardMetaMap).forEach(function (id) {
+      var m = cardMetaMap[id], e = m.el, it = savedMap[id];
+      var live = grouping && it && it.status === 'cart' && !e.hidden;
+      var v = live ? String(grpIndex(m.cat) * 2 + 1) : '';
+      if (e.style.order !== v) e.style.order = v;
+      e.classList.toggle('shop-late', !!(inCart && lateIds[id]));
+      if (live) {
+        var g = groups[m.cat] || (groups[m.cat] = { n: 0, got: 0, sum: 0 });
+        g.n++;
+        if (it.got) g.got++;
+        if (it.price !== null && it.price !== undefined) g.sum += it.price * (it.qty || 1);
+      }
+    });
+    CATS.forEach(function (c, i) {
+      var h = grpEls[c[0]], g = groups[c[0]];
+      if (!h) return;
+      h.hidden = !g;
+      if (!g) return;
+      h.style.order = String(i * 2);
+      h.classList.toggle('done', g.got === g.n);
+      h.innerHTML = (CAT_ICON[c[0]] || '') + ' ' + esc(c[1]) + ' <small>' + g.got + '/' + g.n + ' got' +
+                    (g.sum ? ' &middot; $' + g.sum.toFixed(2) : '') + '</small>';
+    });
+  }
+  CATS.forEach(function (c) {
+    var h = document.createElement('div');
+    h.className = 'cart-grp';
+    h.hidden = true;
+    grid.insertBefore(h, dbResults);
+    grpEls[c[0]] = h;
+  });
+  var shopSel = document.getElementById('shop-on'), shopWrap = document.getElementById('shop-on-wrap');
+  var cartWarn = document.getElementById('cart-warn');
+  for (var so = 0; so < 7; so++) {
+    var opt = document.createElement('option');
+    opt.value = String(so);
+    opt.textContent = dayLabel(so);
+    shopSel.appendChild(opt);
+  }
+  shopSel.addEventListener('change', function () { shopOff = Number(shopSel.value) || 0; render(); });
+
   function render() {
     updateCatCounts();
     var t = q.value.trim().toLowerCase();
@@ -2713,6 +2822,8 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
     grid.classList.toggle('cart-view', state.viewMode === 'cart');
     setToggle(imgToggleBtn, state.noImg);
     setToggle(taxToggleBtn, state.bcTax);
+    groupBtn.hidden = state.viewMode !== 'cart';
+    setToggle(groupBtn, state.groupCart);
 
     var shown = 0;
     var cartCount = 0, nextCount = 0, gotCount = 0;
@@ -2767,6 +2878,8 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       if (ok) shown++;
     });
 
+    var extras = cartExtras(savedMap, shopDay());
+    paintCart(extras.lateIds);
     listBtn.innerHTML = state.viewMode === 'cart' ? 'Show Flyer' : '&#128722; Cart (' + cartCount + ')';
     listBtn.classList.toggle('active', state.viewMode === 'cart');
 
@@ -2812,7 +2925,18 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
       listSum.textContent = 'Cart: ' + cartCount + (cartCount === 1 ? ' item' : ' items') +
                             (gotCount ? ' (' + gotCount + ' got)' : '') +
                             ' · $' + displayTotal.toFixed(2) + taxNote +
-                            (cartUnpriced ? ' (+' + cartUnpriced + ' unpriced)' : '');
+                            (cartUnpriced ? ' (+' + cartUnpriced + ' unpriced)' : '') +
+                            (extras.saving >= 0.5 ? ' · saving $' + extras.saving.toFixed(2) : '');
+    }
+    var cartView = state.viewMode === 'cart';
+    shopWrap.hidden = !(cartView && cartCount > 0);
+    if (cartView && extras.lateCount) {
+      cartWarn.textContent = '\u26A0\uFE0F ' + extras.lateCount + (extras.lateCount === 1 ? ' sale ends' : ' sales end') +
+        (shopOff === 0 ? ' already' : ' before ' + dayLabel(shopOff)) + ' \u2013 ' +
+        (extras.lateCount === 1 ? 'its price' : 'their prices') + ' may be higher (not counted in savings)';
+      cartWarn.hidden = false;
+    } else {
+      cartWarn.hidden = true;
     }
 
     shownEl.textContent = shown;
@@ -2874,18 +2998,30 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
 
   function formatChecklistText() {
     var items = activeBucketItems();
-    var title = state.viewMode === 'next' ? 'Costco Next Week List' : 'Costco Shopping List';
+    var isCart = state.viewMode !== 'next';
+    var title = isCart ? 'Costco Shopping List' : 'Costco Next Week List';
+    var day = shopDay();
     var lines = [title + ' (' + items.length + '):'];
-    var sum = 0;
-    items.forEach(function (it) {
+    var sum = 0, saving = 0, lastCat = null;
+    var byGroup = state.groupCart;
+    (byGroup ? items.slice().sort(function (x, y) { return grpIndex(x.data.cat) - grpIndex(y.data.cat); }) : items).forEach(function (it) {
       var d = it.data;
+      if (byGroup && d.cat !== lastCat && items.length > 1) {
+        lastCat = d.cat;
+        var ci = grpIndex(d.cat);
+        lines.push('');
+        lines.push((CAT_ICON[d.cat] || '') + ' ' + (ci < CATS.length ? CATS[ci][1] : 'Other'));
+      }
       var qStr = (d.qty && d.qty > 1) ? (d.qty + 'x ') : '';
       var pStr = (d.price !== null && d.price !== undefined) ? (' - $' + (d.price * (d.qty || 1)).toFixed(2)) : '';
       if (d.price !== null && d.price !== undefined) sum += d.price * (d.qty || 1);
+      var late = isCart && d.end && endsBefore(d.end, day);
+      if (!late) saving += itemSave(d) * (d.qty || 1);
       var check = d.got ? '\u2705 ' : '\u2B1C ';
-      lines.push(check + qStr + tidyName(d.name) + pStr);
+      lines.push(check + qStr + tidyName(d.name) + pStr + (late ? ' \u26A0\uFE0F sale ends ' + MONTHS[parseDay(d.end).getMonth()] + ' ' + parseDay(d.end).getDate() : ''));
     });
-    lines.push('Total: $' + sum.toFixed(2));
+    lines.push('');
+    lines.push('Total: $' + sum.toFixed(2) + (saving >= 0.5 ? ' (saving $' + saving.toFixed(2) + ')' : ''));
     lines.push(shareUrl());
     return lines.join(NL);
   }
@@ -2948,6 +3084,11 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   imgToggleBtn.addEventListener('click', function () {
     state.noImg = !state.noImg;
     save(NO_IMG_KEY, state.noImg);
+    render();
+  });
+  groupBtn.addEventListener('click', function () {
+    state.groupCart = !state.groupCart;
+    save(GROUP_KEY, state.groupCart);
     render();
   });
   taxToggleBtn.addEventListener('click', function () {
@@ -3057,13 +3198,13 @@ window.__PAGE_HIST__ = __EMBEDDED_HIST__;
   });
   setCols(Number(load(COLS_KEY, 2)));
 
-  // Desktop: cards per row (2 / 3 / 4 / 6), remembered. Default 3.
+  // Desktop: cards per row (1 / 2 / 3 / 4 / 6), remembered. Default 3.
   var DCOLS_KEY = 'cocowest_dcols';
   var dColBtns = Array.prototype.slice.call(document.querySelectorAll('button[data-dcols]'));
   function setDCols(n) {
     n = Number(n);
-    if ([2, 3, 4, 6].indexOf(n) === -1) n = 3;
-    grid.classList.remove('d2', 'd3', 'd4', 'd6');
+    if ([1, 2, 3, 4, 6].indexOf(n) === -1) n = 3;
+    grid.classList.remove('d1', 'd2', 'd3', 'd4', 'd6');
     grid.classList.add('d' + n);
     dColBtns.forEach(function (b) {
       var on = Number(b.getAttribute('data-dcols')) === n;
@@ -3404,6 +3545,8 @@ def render_html(
             attrs += f' data-price="{i.price:.2f}"'
         if i.disc_pct:
             attrs += f' data-disc="{i.disc_pct}"'
+        if i.save_amt:
+            attrs += f' data-save="{i.save_amt:.2f}"'
         if is_repeat:
             attrs += ' data-seen="1"'
 
