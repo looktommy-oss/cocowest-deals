@@ -40,16 +40,6 @@ if SITE_URL and not SITE_URL.endswith("/"):
     SITE_URL += "/"
 STATE_URL = SITE_URL + "state.json" if SITE_URL else ""
 
-WEEKEND_RE = re.compile(
-    os.getenv("WEEKEND_RE", r"(?:weekend[-_\s]+(?:[\w-]+[-_\s]+){0,3}update|sales?[-_\s]+update)"),
-    re.I,
-)
-IGNORE_RE = re.compile(
-    r"(seasonal|electronics|food[-_\s]review|review|recall|contest|clothing|executive)",
-    re.I,
-)
-SALES_POST_RE = re.compile(r"(costco[-_\s]+flyer|sale[-_\s]+items)", re.I)
-
 FUZZY_THRESHOLD = 0.92
 
 TZ = ZoneInfo("America/Vancouver")
@@ -146,8 +136,14 @@ _MONTH_ALIASES = {
 _MONTH_PAT = "|".join(
     _MONTH_NAMES + tuple(sorted(_MONTH_ALIASES, key=len, reverse=True))
 )
+_ORD = r"(?:st|nd|rd|th)?"
 RANGE_RE = re.compile(
-    rf"\b({_MONTH_PAT})\.?\s+(\d{{1,2}})(?:\s*[-–—]\s*|\s+)(?:({_MONTH_PAT})\.?\s+)?(\d{{1,2}})[,\s]+(\d{{4}})",
+    rf"\b({_MONTH_PAT})\.?\s+(\d{{1,2}}){_ORD}(?:[,\s]+(\d{{4}}))?"
+    rf"(?:\s*[-–—]\s*|\s+to\s+|\s+)(?:({_MONTH_PAT})\.?\s+)?(\d{{1,2}}){_ORD}[,\s]+(\d{{4}})",
+    re.I,
+)
+SINGLE_DATE_RE = re.compile(
+    rf"\b({_MONTH_PAT})\.?\s+(\d{{1,2}}){_ORD}[,\s]+(\d{{4}})\b",
     re.I,
 )
 
@@ -161,18 +157,28 @@ def _month_num(name: str):
 
 def parse_range(text: str):
     m = RANGE_RE.search(text or "")
-    if not m:
-        return None
-    m1, d1, m2, d2, year = m.groups()
-    mo1 = _month_num(m1)
-    mo2 = _month_num(m2) if m2 else mo1
-    y = int(year)
-    try:
-        end = date(y, mo2, int(d2))
-        start = date(y if mo2 >= mo1 else y - 1, mo1, int(d1))
-    except (TypeError, ValueError):
-        return None
-    return (start, end) if start <= end else None
+    if m:
+        m1, d1, y1, m2, d2, y2 = m.groups()
+        mo1 = _month_num(m1)
+        mo2 = _month_num(m2) if m2 else mo1
+        end_y = int(y2)
+        start_y = int(y1) if y1 else (end_y if mo2 >= mo1 else end_y - 1)
+        try:
+            start = date(start_y, mo1, int(d1))
+            end = date(end_y, mo2, int(d2))
+            return (start, end) if start <= end else None
+        except (TypeError, ValueError):
+            return None
+
+    m = SINGLE_DATE_RE.search(text or "")
+    if m:
+        mo, d, y = _month_num(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            dt = date(y, mo, d)
+            return (dt, dt)
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def range_from_soup(soup: BeautifulSoup):
@@ -2700,7 +2706,6 @@ def main() -> int:
     env_weekend = os.getenv("WEEKEND_URL")
     weekend_forced = bool(env_weekend)
     monday_url, weekend_url, ranges = os.getenv("MONDAY_URL"), env_weekend, {}
-    home = None
 
     if scheduled:
         # Scheduled runs only poll while a post is still missing, and only inside
@@ -2716,23 +2721,34 @@ def main() -> int:
             return 0
         print(f"[gate] {now:%a %H:%M} Vancouver: waiting for {', '.join(sorted(need))}")
         try:
-            home = fetch(scraper, BASE_URL, retries=2)  # a single, light request
+            d_monday, d_weekend, d_ranges = None, None, {}
+            if "monday" in need:
+                d_monday, d_ranges["monday"] = latest_from_category(
+                    fetch(scraper, MONDAY_CAT_URL, retries=2)
+                )
+            if "weekend" in need:
+                d_weekend, d_ranges["weekend"] = latest_from_category(
+                    fetch(scraper, WEEKEND_CAT_URL, retries=2)
+                )
         except RuntimeError as exc:
-            print(f"::warning::CocoWest homepage check failed ({exc}); will try again next run")
+            print(f"::warning::CocoWest archive check failed ({exc}); will try again next run")
             set_output("deploy", "false")
             return 0
-        d_monday, d_weekend, d_ranges = discover_posts(home)
         ready = posts_ready(need, d_monday, d_weekend, d_ranges, prev_state, today)
         if not ready:
             print("[gate] not posted yet; leaving the site alone.")
             set_output("deploy", "false")
             return 0
         print(f"[gate] new post detected: {', '.join(sorted(ready))}")
+        if d_monday and not monday_url:
+            monday_url, ranges["monday"] = d_monday, d_ranges.get("monday")
+        if d_weekend and not weekend_url:
+            weekend_url, ranges["weekend"] = d_weekend, d_ranges.get("weekend")
 
     if not monday_url:
-        if home is None:
-            home = fetch(scraper, BASE_URL)
-        monday_url, weekend_url, ranges = discover_posts(home)
+        monday_url, ranges["monday"] = latest_from_category(fetch(scraper, MONDAY_CAT_URL))
+    if not weekend_url:
+        weekend_url, ranges["weekend"] = latest_from_category(fetch(scraper, WEEKEND_CAT_URL))
 
     if not monday_url:
         print("ERROR: could not find Monday/Sales post.", file=sys.stderr)
