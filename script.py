@@ -401,6 +401,10 @@ def list_posts(page_html: str):
     return entries
 
 
+def is_reused_slug_post(e) -> bool:
+    return not e["range"] and bool(SLUG_REUSED_RE.search(urlparse(e["href"]).path))
+
+
 def _newest(entries):
     return max(entries, key=lambda e: (e["range"][1], e["range"][0], -e["pos"]))
 
@@ -414,6 +418,11 @@ def latest_from_category(cat_html: str, kind=None):
     entries = list_posts(cat_html)
     if not entries:
         return None, None
+    top = entries[0]
+    # CocoWest reuses last week's slug for the new post ("...-2"). If its dates can't be read from the
+    # listing, don't skip it for last week's post: main() reads the real range from the post's own <h1>.
+    if is_reused_slug_post(top) and not NON_SALES_RE.search(top["text"]):
+        return top["href"], None
     dated = [e for e in entries[:6] if e["range"] and not NON_SALES_RE.search(e["text"])]
     if not dated:
         return entries[0]["href"], None
@@ -442,6 +451,8 @@ def best_candidate(a, b):
     a, b = a or (None, None), b or (None, None)
     if not b[0]:
         return a
+    if a[0] and not a[1] and SLUG_REUSED_RE.search(urlparse(a[0]).path):
+        return a  # undated reused-slug post is this week's; an older dated post must not replace it
     if not a[0]:
         return b
     if b[1] and (not a[1] or (b[1][1], b[1][0]) > (a[1][1], a[1][0])):
