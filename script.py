@@ -272,16 +272,19 @@ def weekend_over(rng, forced: bool, today, monday_range=None) -> bool:
     return today > rng[1] + timedelta(days=1)
 
 
+SLUG_REUSED_RE = re.compile(r"(?<=[a-z])-\d{1,2}/?$")  # "...-mb-sk-2": WordPress duplicate-slug suffix
 DATED_POST_RE = re.compile(r"^/(\d{4})/(\d{2})/[^/]+/?$")  # CocoWest permalinks: /2026/11/slug/
 
 # Posts that are never a weekly sales post, whatever tag they carry.
 NON_SALES_RE = re.compile(
     r"super\s*post|aisle|food\s+review|\breview\b|recipe|giveaway|recall|executive\s+coupon|"
-    r"cash\s*back|capital\s+one|how\s+to\s+save|sponsored",
+    r"cash\s*back|capital\s+one|how\s+to\s+save|sponsored|holiday\s+hours|store\s+hours|gift\s+guide",
     re.I,
 )
 SALES_TITLE_RE = re.compile(
-    r"flyer|sales?\s+items?|sales?\s+update|weekend\s+update|boxing\s+(?:day|week)|black\s+friday|cyber\s+monday",
+    r"flyer|sales?\s+items?|sales?\s+update|weekend\s+update|boxing\s+(?:day|week)|black\s+friday|cyber\s+monday|"
+    r"hot\s+buys|super\s+savings|savings\s+event|member\s+(?:only|exclusive)|holiday\s+(?:sale|deals?|savings)|"
+    r"christmas\s+(?:eve\s+)?(?:sale|deals?)|new\s+year.{0,20}(?:sale|deals?)|\bdeals\b",
     re.I,
 )
 WEEKEND_TITLE_RE = re.compile(r"weekend\s+update", re.I)
@@ -383,13 +386,18 @@ def list_posts(page_html: str):
 
     entries = []
     for pos, h in enumerate(order):
-        blob = f"{texts[h]} {urlparse(h).path.replace('-', ' ')}"
-        rng = parse_range(blob) or parse_range_noyear(blob, h)
-        hint = None
-        if is_dated_permalink(h):
-            card = _card_text(anchors[h], container)
-            hint = next((k for rx, k in LABEL_HINTS if rx.search(card)), None)
-        entries.append({"href": h, "text": texts[h], "range": rng, "hint": hint, "pos": pos})
+        card = _card_text(anchors[h], container) if is_dated_permalink(h) else ""
+        path = urlparse(h).path
+        title_blob = f"{texts[h]} {card}".strip()
+        # The visible title (link text + the listing card around it) is the truth. The slug is only a
+        # last resort, and never when it ends in WordPress's "-2" duplicate marker: CocoWest reuses
+        # last week's slug for the new post, so "december-4-6...-2" can really be December 11-13.
+        rng = parse_range(title_blob) or parse_range_noyear(title_blob, h)
+        if not rng and not SLUG_REUSED_RE.search(path):
+            slug = path.replace("-", " ")
+            rng = parse_range(slug) or parse_range_noyear(slug, h)
+        hint = next((k for rx, k in LABEL_HINTS if rx.search(card)), None) if card else None
+        entries.append({"href": h, "text": texts[h] or card, "range": rng, "hint": hint, "pos": pos})
     return entries
 
 
@@ -423,7 +431,8 @@ def classify_entry(e):
     if not SALES_TITLE_RE.search(f"{title} {urlparse(e['href']).path.replace('-', ' ')}"):
         return None
     start, end = rng
-    if WEEKEND_TITLE_RE.search(title) or (end - start).days <= 4 or start.weekday() >= 3:
+    span = (end - start).days
+    if WEEKEND_TITLE_RE.search(title) or span <= 4 or (start.weekday() >= 3 and span <= 5):
         return "weekend"  # short span or Thu-Sun start = a weekend/holiday update
     return "monday"
 
