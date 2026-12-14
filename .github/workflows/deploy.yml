@@ -2,40 +2,44 @@ name: Update CocoWest New Deals
 
 on:
   schedule:
-    # GitHub cron is UTC only (BC is on UTC-7 year-round).
+    # GitHub cron is UTC only. BC has been on UTC-7 year-round since March 2026.
     # script.py checks Vancouver time and exits instantly (no request to
     # CocoWest) outside its polling windows or once the week's post is captured.
     #
-    # Minutes are :07 / :37 on purpose: GitHub delays or drops runs scheduled
-    # exactly on the hour/half-hour when its queue is busy. script.py allows a
-    # 20 minute grace past each window's end, so the last run of the evening
-    # (06:07 UTC = 11:07 pm) still counts.
+    # Minutes are :07 / :22 / :37 / :52 on purpose: GitHub delays or drops runs
+    # scheduled exactly on the hour/half-hour when its queue is busy. Runs every
+    # 15 minutes. script.py allows a 20 minute grace past each window's end, so
+    # the last run of the evening (06:07 UTC = 11:07 pm) still counts.
     #
     # ---- Normal weeks -------------------------------------------------------
     # Monday post  : Mon 3pm-11pm, then Tue and Wed 8am-9am and 3pm-11pm
     # Weekend post : Fri 1pm-11pm, then Sat 8am-9am and 3pm-11pm
-    # Evening windows, first part (Mon, Tue, Wed, Sat), UTC 22:00-23:37
-    - cron: '7,37 22,23 * * 1,2,3,6'
+    # Evening windows, first part (Mon, Tue, Wed, Sat), UTC 22:00-23:52
+    - cron: '7,22,37,52 22,23 * * 1,2,3,6'
     # Evening windows, after UTC midnight (Tue, Wed, Thu, Sat, Sun), UTC 00:00-06:07
-    - cron: '7,37 0-5 * * 0,2,3,4,6'
+    - cron: '7,22,37,52 0-5 * * 0,2,3,4,6'
     - cron: '7 6 * * 0,2,3,4,6'
     # Morning windows (Tue, Wed, Sat), UTC 15:00-17:07
-    - cron: '7,37 15,16 * * 2,3,6'
+    - cron: '7,22,37,52 15,16 * * 2,3,6'
     - cron: '7 17 * * 2,3,6'
-    # Friday afternoon/evening start, UTC 20:00-23:37
-    - cron: '7,37 20-23 * * 5'
+    # Friday afternoon/evening start, UTC 20:00-23:52
+    - cron: '7,22,37,52 20-23 * * 5'
     #
-    # ---- Holiday periods: every day, 7am-11pm Vancouver (UTC 14:00-06:37) ----
+    # ---- Holiday periods: every day, 7am-11pm Vancouver (UTC 14:00-06:07) ----
     # Cron can't know holidays, so these cover the calendar dates instead.
     # Dates are UTC and padded by a day, because Vancouver evenings land on the
     # next UTC date. script.py still decides whether to actually poll.
     # Black Friday week through Cyber Monday (US Thanksgiving falls Nov 22-28, so Black Friday week starts Nov 19 at the
     # earliest and Cyber Monday is Dec 2 at the latest; Nov 19 - Dec 5 covers every year):
-    - cron: '7,37 0-6,14-23 19-30 11 *'
-    - cron: '7,37 0-6,14-23 1-5 12 *'
+    - cron: '7,22,37,52 0-5,14-23 19-30 11 *'
+    - cron: '7 6 19-30 11 *'
+    - cron: '7,22,37,52 0-5,14-23 1-5 12 *'
+    - cron: '7 6 1-5 12 *'
     # Christmas, Boxing Week, New Year:
-    - cron: '7,37 0-6,14-23 19-31 12 *'
-    - cron: '7,37 0-6,14-23 1-7 1 *'
+    - cron: '7,22,37,52 0-5,14-23 19-31 12 *'
+    - cron: '7 6 19-31 12 *'
+    - cron: '7,22,37,52 0-5,14-23 1-7 1 *'
+    - cron: '7 6 1-7 1 *'
   workflow_dispatch:
     inputs:
       force_notify:
