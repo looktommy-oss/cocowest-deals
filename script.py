@@ -49,12 +49,22 @@ STATE_URL = SITE_URL + "state.json" if SITE_URL else ""
 
 FUZZY_THRESHOLD = 0.92
 
-TZ = ZoneInfo("America/Vancouver")
+def _vancouver_tz():
+    """BC adopted permanent UTC-7 on 2026-03-08 (no more PST). The runner's tz database may predate that,
+    in which case it would report UTC-8 in winter and shift every polling window an hour. Detect and pin."""
+    zone = ZoneInfo("America/Vancouver")
+    if datetime(2027, 1, 15, 12, tzinfo=zone).utcoffset() != timedelta(hours=-7):
+        print("[tz] system tz data is out of date for BC; using fixed UTC-7", file=sys.stderr)
+        return timezone(timedelta(hours=-7), "PT")
+    return zone
+
+
+TZ = _vancouver_tz()
 STATE_FILE = os.getenv("STATE_FILE")  # optional local copy of state.json (checked out from gh-pages)
 
 # ---- Polling windows (Vancouver time; weekday: Mon=0 ... Sun=6) -------------
 # The workflow cron is deliberately wider than these windows (so it survives the
-# PST/PDT clock change); this table is what actually decides whether to poll.
+# clock-change rules); this table is what actually decides whether to poll.
 def _hm(h, m=0):
     return h * 60 + m
 
@@ -250,7 +260,7 @@ def published_date_from_soup(soup: BeautifulSoup):
             continue
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(ZoneInfo("America/Vancouver")).date()
+        return dt.astimezone(TZ).date()
     return None
 
 
@@ -1207,7 +1217,7 @@ def build_history(prev_state, mode, target_url, ids):
 
 def update_price_db(prev_state, target_items, valid_range):
     db = dict(prev_state.get("price_db") or {})
-    today_str = datetime.now(ZoneInfo("America/Vancouver")).strftime("%Y-%m-%d")
+    today_str = datetime.now(TZ).strftime("%Y-%m-%d")
     date_label = valid_range[0].isoformat() if valid_range else today_str
 
     for i in target_items:
@@ -3451,7 +3461,7 @@ def render_html(
     post_status=None,
     server_overrides=None,
 ) -> str:
-    stamp = datetime.now(ZoneInfo("America/Vancouver")).strftime("%b %d, %I:%M %p")
+    stamp = datetime.now(TZ).strftime("%b %d, %I:%M %p")
     esc = html.escape
     exclusive_urls = exclusive_urls or set()
     seen_ids = seen_ids or set()
